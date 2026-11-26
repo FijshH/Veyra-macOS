@@ -1,0 +1,9 @@
+# macOS & SwiftPM build outputs
+.DS_Store
+dist/
+macos/VeyraMac/.build/
+macos/VeyraMac/.swiftpm/
+macos/obs-plugin/deps/obs-headers/
+macos/obs-plugin/deps/simde/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
