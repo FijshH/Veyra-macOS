@@ -112,7 +112,8 @@ struct PresentParamsGPU {
     var uvScale: SIMD2<Float>
     var uvOffset: SIMD2<Float>
     var enhancedGamma: UInt32
-    var bicubic: UInt32
+    /// 0 = exact bilinear (1:1), 1 = Catmull-Rom (upscale/warp), 2 = Lanczos-2 AA (downscale).
+    var resampleMode: UInt32
     var panoWarp: Float = 0
     var pad1: UInt32 = 0
 }
@@ -282,10 +283,15 @@ public final class MetalEnhancementEngine: NSObject {
     private let copier = PixelBufferCopier()
     private let cadenceAnalyzer = SceneCadenceAnalyzer()
     private let vtML = VideoToolboxMLProcessor()
+    private let fgLatencyGate = FrameLatencyGate()
+    private let scanoutMetrics = ScanoutMetrics()
+    private let traceLogger = FrameTraceLogger.shared
     private var prevUnique: (frame: EngineFrame, signature: LumaSignature?)?
     private var frameSeq: UInt64 = 0
     private var fgInFlight = false
     private var fgWarmKey: (Int, Int, OSType)?
+    private var lastDisplayedHostTime: CFTimeInterval = 0
+    private var lastMeasuredRefreshInterval: Double = 1.0 / 60.0
 
     // Telemetry
     private var telemetry = PipelineTelemetry()
@@ -419,14 +425,37 @@ public final class MetalEnhancementEngine: NSObject {
             settingsGeneration &+= 1
         }
         if old.frameGen != settings.frameGen || old.masterEnabled != settings.masterEnabled
-            || old.deduplicate60To30 != settings.deduplicate60To30 {
+            || old.deduplicate60To30 != settings.deduplicate60To30
+            || old.autoBypassSlowFrameGen != settings.autoBypassSlowFrameGen
+            || old.frameGenFallback != settings.frameGenFallback {
             pacer.reset()
+            pacer.holdCadence = false
+            fgLatencyGate.enabled = settings.autoBypassSlowFrameGen
+            if old.frameGen != settings.frameGen || old.masterEnabled != settings.masterEnabled
+                || old.autoBypassSlowFrameGen != settings.autoBypassSlowFrameGen {
+                fgLatencyGate.reset()
+                prevUnique = nil
+                cadenceAnalyzer.reset()
+                traceLogger.log(event: "RESET", hostTime: CACurrentMediaTime(), refreshMs: lastMeasuredRefreshInterval * 1000.0, note: "settings")
+            }
         }
         stateLock.unlock()
 
         if settings.lutPath != loadedLutPath {
             reloadLUT(path: settings.lutPath)
         }
+    }
+
+    /// Manually resets the ML FG latency gate so the user can re-probe after transient GPU load.
+    public func retryFrameGeneration() {
+        stateLock.lock()
+        fgLatencyGate.reset()
+        pacer.reset()
+        pacer.holdCadence = false
+        prevUnique = nil
+        cadenceAnalyzer.reset()
+        traceLogger.log(event: "RESET", hostTime: CACurrentMediaTime(), refreshMs: lastMeasuredRefreshInterval * 1000.0, note: "manual_retry")
+        stateLock.unlock()
     }
 
     /// Settings with presentation-only / non-video fields normalised away.
@@ -436,6 +465,14 @@ public final class MetalEnhancementEngine: NSObject {
         n.audioMonitoringEnabled = false
         n.audioVolume = 0
         n.showTelemetryHUD = false
+        n.preferredCaptureDeviceID = ""
+        n.preferredCaptureDeviceName = ""
+        n.preferredCaptureFormatID = ""
+        n.preferredCaptureWidth = 0
+        n.preferredCaptureHeight = 0
+        n.preferredCaptureFPS = 0
+        n.preferredAudioDeviceID = ""
+        n.preferredAudioDeviceName = ""
         return n
     }
 
@@ -443,8 +480,12 @@ public final class MetalEnhancementEngine: NSObject {
         stateLock.lock()
         currentSourceKind = kind
         pacer.reset()
+        pacer.holdCadence = false
+        fgLatencyGate.reset()
+        scanoutMetrics.reset()
         prevUnique = nil
         cadenceAnalyzer.reset()
+        lastDisplayedHostTime = 0
         stateLock.unlock()
     }
 
@@ -476,7 +517,14 @@ public final class MetalEnhancementEngine: NSObject {
     public func setDisplayRefreshInterval(_ interval: Double) {
         guard interval > 0.004 && interval < 0.05 else { return }
         stateLock.lock()
+        let prevInterval = lastMeasuredRefreshInterval
+        lastMeasuredRefreshInterval = interval
         pacer.displayInterval = interval
+        // Reset the latency gate if display refresh changed meaningfully (e.g. 60 Hz -> 120 Hz ProMotion).
+        if abs(interval - prevInterval) > 0.0015 {
+            fgLatencyGate.reset()
+            scanoutMetrics.reset()
+        }
         stateLock.unlock()
     }
 
@@ -526,8 +574,15 @@ public final class MetalEnhancementEngine: NSObject {
         captureFrameTimes.append(arrival)
         stateLock.unlock()
 
-        let fgEnabled = settings.masterEnabled && settings.frameGen == .vtLowLatency2x && vtFrameGenSupported
-        let wantAnalysis = settings.deduplicate60To30 || fgEnabled
+        let userFgEnabled = settings.masterEnabled && settings.frameGen == .vtLowLatency2x && vtFrameGenSupported
+        stateLock.lock()
+        fgLatencyGate.enabled = settings.autoBypassSlowFrameGen
+        let gateBypassed = userFgEnabled && settings.autoBypassSlowFrameGen && fgLatencyGate.isBypassed
+        let fgEnabled = userFgEnabled && !gateBypassed
+        let dedupEnabled = gateBypassed ? (settings.frameGenFallback == .hold30) : settings.deduplicate60To30
+        let holdMode = gateBypassed && settings.frameGenFallback == .hold30
+        stateLock.unlock()
+        let wantAnalysis = dedupEnabled || fgEnabled
         guard let (buffer, signature) = copier.copy(source, wantSignature: wantAnalysis) else {
             stateLock.lock()
             poolDrops += 1
@@ -537,7 +592,8 @@ public final class MetalEnhancementEngine: NSObject {
         let fmt = CVPixelBufferGetPixelFormatType(buffer)
         let w = CVPixelBufferGetWidth(buffer)
         let h = CVPixelBufferGetHeight(buffer)
-        let ptsUs = UInt64(max(0, presentationTime.isValid ? CMTimeGetSeconds(presentationTime) : arrival) * 1_000_000.0)
+        let ptsSec = presentationTime.isValid ? CMTimeGetSeconds(presentationTime) : arrival
+        let ptsUs = UInt64(max(0, ptsSec) * 1_000_000.0)
 
         stateLock.lock()
         var isDuplicate = false
@@ -551,7 +607,7 @@ public final class MetalEnhancementEngine: NSObject {
                     sad: sig.sad(against: prevSig),
                     ptsUs: ptsUs
                 )
-                isDuplicate = settings.deduplicate60To30 && res.isDuplicate
+                isDuplicate = dedupEnabled && res.isDuplicate
                 isSceneCut = res.isSceneCut
             } else {
                 cadenceAnalyzer.reset()
@@ -559,14 +615,16 @@ public final class MetalEnhancementEngine: NSObject {
             }
         }
         if isDuplicate {
+            let refreshMs = lastMeasuredRefreshInterval * 1000.0
             stateLock.unlock()
+            traceLogger.log(event: "DUP", hostTime: arrival, ptsSec: ptsSec, seq: frameSeq, refreshMs: refreshMs)
             return
         }
 
         frameSeq &+= 1
         let seq = frameSeq
         uniqueFrameTimes.append(arrival)
-        pacer.noteRealTimestamp(presentationTime.isValid ? CMTimeGetSeconds(presentationTime) : arrival)
+        pacer.noteRealTimestamp(ptsSec)
         let frame = EngineFrame(
             buffer: buffer,
             seq: seq,
@@ -586,17 +644,32 @@ public final class MetalEnhancementEngine: NSObject {
             doFG = true
             fgInFlight = true
         }
-        // Without active frame generation every frame is shown immediately (event-driven) and only
-        // the newest pending frame is kept: lowest possible capture-to-glass latency.
-        let eventDriven = !(fgEnabled && pacer.interpolationUseful)
+        // Without active frame generation or Hold-30 mode, every frame is shown immediately
+        // (event-driven) and only the newest pending frame is kept: lowest capture-to-glass latency.
+        let eventDriven = !(fgEnabled && pacer.interpolationUseful) && !holdMode
         pacer.latestOnly = eventDriven
+        pacer.holdCadence = holdMode
         pacer.submitReal(frame, seq: seq, now: arrival, interpolationRequested: doFG)
         var warm = false
         if fgEnabled, fgWarmKey == nil || fgWarmKey! != (w, h, fmt) {
+            let changed = fgWarmKey != nil
             fgWarmKey = (w, h, fmt)
             warm = true
+            if changed {
+                fgLatencyGate.reset()
+            }
         }
+        let refreshMs = lastMeasuredRefreshInterval * 1000.0
         stateLock.unlock()
+
+        traceLogger.log(
+            event: "REAL",
+            hostTime: arrival,
+            ptsSec: ptsSec,
+            seq: seq,
+            refreshMs: refreshMs,
+            note: doFG ? "fg" : (holdMode ? "hold30" : (isSceneCut ? "cut" : ""))
+        )
 
         if warm {
             vtML.ensureStarted(width: w, height: h, format: fmt)
@@ -610,21 +683,59 @@ public final class MetalEnhancementEngine: NSObject {
         let currPTS = presentationTime.isValid ? presentationTime : CMTimeMake(value: 2, timescale: 60)
         let fullRange = frame.sourceFullRange
         let midPTS = CMTimeMultiplyByFloat64(CMTimeAdd(prevPTS, currPTS), multiplier: 0.5)
-        vtML.interpolateMidframe(previous: prev.buffer, current: buffer, prevPTS: prevPTS, currPTS: currPTS) { [weak self] interp, elapsedMs in
+        let submitHost = CACurrentMediaTime()
+        vtML.interpolateMidframe(previous: prev.buffer, current: buffer, prevPTS: prevPTS, currPTS: currPTS) { [weak self] interp, processMs in
             guard let self = self else { return }
             let now = CACurrentMediaTime()
+            let endToEndMs = (now - submitHost) * 1000.0
             self.stateLock.lock()
             self.fgInFlight = false
-            if elapsedMs > 0 {
-                self.telemetry.fgMs = self.telemetry.fgMs == 0 ? elapsedMs : self.telemetry.fgMs * 0.8 + elapsedMs * 0.2
-            }
+            let refreshInterval = self.lastMeasuredRefreshInterval
+            let triggeredBypass = self.fgLatencyGate.recordSample(
+                endToEndMs: endToEndMs,
+                processMs: processMs,
+                refreshInterval: refreshInterval
+            )
+            self.telemetry.fgMs = self.fgLatencyGate.emaEndToEndMs > 0 ? self.fgLatencyGate.emaEndToEndMs : endToEndMs
+            self.telemetry.fgProcessMs = self.fgLatencyGate.emaProcessMs > 0 ? self.fgLatencyGate.emaProcessMs : processMs
+            let accepted: Bool
             if let interp {
                 let mid = EngineFrame(buffer: interp, seq: seq, isInterpolated: true, sourceFullRange: fullRange, pts: midPTS, arrivalTime: arrival)
-                self.pacer.submitInterpolated(mid, beforeSeq: seq, now: now)
+                accepted = self.pacer.submitInterpolated(mid, beforeSeq: seq, now: now)
             } else {
                 self.pacer.interpolationFailed(beforeSeq: seq)
+                accepted = false
+            }
+            if triggeredBypass {
+                let reason = self.fgLatencyGate.bypassReason ?? "ML latency > refresh"
+                self.pacer.reset()
+                self.pacer.holdCadence = self.currentSettings.frameGenFallback == .hold30
+                self.prevUnique = nil
+                self.cadenceAnalyzer.reset()
+                let fallbackDesc = self.currentSettings.frameGenFallback == .hold30 ? "Hold 30fps" : "60fps passthrough"
+                NSLog("[Veyra] Auto-bypassing ML FG (%@) -> %@", reason, fallbackDesc)
+                self.traceLogger.log(
+                    event: "BYPASS",
+                    hostTime: now,
+                    seq: seq,
+                    fgEndToEndMs: self.fgLatencyGate.emaEndToEndMs,
+                    fgProcessMs: self.fgLatencyGate.emaProcessMs,
+                    refreshMs: refreshInterval * 1000.0,
+                    note: "\(reason) -> \(fallbackDesc)"
+                )
             }
             self.stateLock.unlock()
+
+            self.traceLogger.log(
+                event: interp == nil ? "MID_FAIL" : (accepted ? "MID" : "MID_LATE"),
+                hostTime: now,
+                ptsSec: CMTimeGetSeconds(midPTS),
+                seq: seq,
+                isInterpolated: true,
+                fgEndToEndMs: endToEndMs,
+                fgProcessMs: processMs,
+                refreshMs: refreshInterval * 1000.0
+            )
         }
     }
 
@@ -776,10 +887,19 @@ public final class MetalEnhancementEngine: NSObject {
         let shownFrame = processed && !useTestPattern ? displayedFrame?.frame : nil
         let arrivalTime = shownFrame?.arrivalTime ?? 0
         let ptsSeconds = shownFrame.map { $0.pts.isValid ? CMTimeGetSeconds($0.pts) : 0 } ?? 0
+        let shownSeq = shownFrame?.seq ?? 0
+        let shownInterp = shownFrame?.isInterpolated ?? false
         drawable.addPresentedHandler { [weak self] presented in
             guard let self = self else { return }
             let glass = presented.presentedTime
             self.stateLock.lock()
+            if glass > 0 {
+                self.scanoutMetrics.record(presentedTime: glass)
+            }
+            let prevGlass = self.lastDisplayedHostTime
+            if glass > 0 && isNewContent {
+                self.lastDisplayedHostTime = glass
+            }
             if glass > 0 && arrivalTime > 0 {
                 let ms = (glass - arrivalTime) * 1000
                 if ms > 0 && ms < 500 { self.latencySamples.append(ms) }
@@ -788,7 +908,20 @@ public final class MetalEnhancementEngine: NSObject {
                 if self.latencySamples.count > 60 { self.latencySamples.removeFirst(self.latencySamples.count - 60) }
                 if self.ptsLatencySamples.count > 60 { self.ptsLatencySamples.removeFirst(self.ptsLatencySamples.count - 60) }
             }
+            let refreshMs = self.lastMeasuredRefreshInterval * 1000.0
             self.stateLock.unlock()
+            if glass > 0 && isNewContent && shownSeq > 0 {
+                let intervalMs = prevGlass > 0 ? (glass - prevGlass) * 1000.0 : 0
+                self.traceLogger.log(
+                    event: "PRESENT",
+                    hostTime: glass,
+                    ptsSec: ptsSeconds,
+                    seq: shownSeq,
+                    isInterpolated: shownInterp,
+                    intervalMs: intervalMs,
+                    refreshMs: refreshMs
+                )
+            }
         }
         let sema = inFlightSemaphore
         let outW = cached.enhanced.width
@@ -1251,6 +1384,19 @@ public final class MetalEnhancementEngine: NSObject {
         }
     }
 
+    static func selectResampleMode(scaleRatioX: Float, scaleRatioY: Float, panoWarp: Float) -> UInt32 {
+        if abs(panoWarp) > 0.0001 {
+            return 1 // Catmull-Rom for panoramic non-linear warp
+        }
+        if abs(scaleRatioX - 1) <= 0.015 && abs(scaleRatioY - 1) <= 0.015 {
+            return 0 // Exact 1:1 bilinear
+        }
+        if scaleRatioX < 0.985 || scaleRatioY < 0.985 {
+            return 2 // Lanczos-2 AA downscale (upstream v2.2.2)
+        }
+        return 1 // Catmull-Rom bicubic upscale
+    }
+
     private func encodePresent(cb: MTLCommandBuffer, target: MTLTexture, cached: CachedOutput, settings: EnhancementSettings) {
         let (uvScale, uvOffset, panoWarp) = Self.presentUVTransform(
             srcW: cached.contentW, srcH: cached.contentH,
@@ -1266,12 +1412,12 @@ public final class MetalEnhancementEngine: NSObject {
         renc.label = "present"
         let split = settings.masterEnabled && settings.splitCompare && cached.original != nil
         // Exact bilinear when the content maps ~1:1 onto drawable pixels (fullscreen 1440p / 16:10 Retina),
-        // otherwise Catmull-Rom bicubic for sharp window / panoramic / fractional scaling.
+        // Lanczos-2 AA when downscaling (upstream v2.2.2), Catmull-Rom bicubic for upscaling / panoramic warp.
         let shownW = Float(target.width) * uvScale.x
         let shownH = Float(target.height) * uvScale.y
         let scaleRatioX = shownW / Float(max(cached.enhanced.width, 1))
         let scaleRatioY = shownH / Float(max(cached.enhanced.height, 1))
-        let bicubic = abs(panoWarp) > 0.0001 || abs(scaleRatioX - 1) > 0.015 || abs(scaleRatioY - 1) > 0.015
+        let resampleMode = Self.selectResampleMode(scaleRatioX: scaleRatioX, scaleRatioY: scaleRatioY, panoWarp: panoWarp)
         var pp = PresentParamsGPU(
             splitPos: settings.splitPosition,
             splitEnabled: split ? 1 : 0,
@@ -1280,7 +1426,7 @@ public final class MetalEnhancementEngine: NSObject {
             uvScale: uvScale,
             uvOffset: uvOffset,
             enhancedGamma: cached.isGamma ? 1 : 0,
-            bicubic: bicubic ? 1 : 0,
+            resampleMode: resampleMode,
             panoWarp: panoWarp
         )
         renc.setRenderPipelineState(presentPSO)
@@ -1321,6 +1467,10 @@ public final class MetalEnhancementEngine: NSObject {
         telemetry.duplicateFramesSkipped = cadenceAnalyzer.duplicateCount
         telemetry.sceneCutsDetected = cadenceAnalyzer.sceneCutCount
         telemetry.pacerDrops = pacer.droppedFrames + poolDrops
+        telemetry.displayRefreshHz = lastMeasuredRefreshInterval > 0 ? 1.0 / lastMeasuredRefreshInterval : 60.0
+        telemetry.scanoutFPS = scanoutMetrics.scanoutFPS(referenceNow: now)
+        telemetry.scanoutOnePercentLowFPS = scanoutMetrics.onePercentLowFPS()
+        telemetry.presentP99Ms = scanoutMetrics.p99IntervalMs()
         if !latencySamples.isEmpty {
             let sorted = latencySamples.sorted()
             telemetry.latencyMs = sorted[sorted.count / 2]
@@ -1332,10 +1482,16 @@ public final class MetalEnhancementEngine: NSObject {
         let fgUseful = pacer.interpolationUseful
         let contentMs = pacer.contentInterval * 1000
         let lateFG = pacer.lateInterpolations
+        let isBypassed = settings.masterEnabled && settings.frameGen == .vtLowLatency2x && settings.autoBypassSlowFrameGen && fgLatencyGate.isBypassed
+        telemetry.fgBypassed = isBypassed
         if !settings.masterEnabled || settings.frameGen == .off {
             telemetry.fgStatus = "Off"
         } else if !vtFrameGenSupported {
             telemetry.fgStatus = "Unsupported on this Mac"
+        } else if isBypassed {
+            let reason = fgLatencyGate.bypassReason ?? "ML latency > refresh"
+            let action = settings.frameGenFallback == .hold30 ? "Hold 30 fps" : "Bypassed"
+            telemetry.fgStatus = "\(action) (\(reason))"
         } else if let err = vtML.lastError {
             telemetry.fgStatus = "Error: \(err)"
         } else if vtML.isStarting {
@@ -1353,8 +1509,9 @@ public final class MetalEnhancementEngine: NSObject {
         stateLock.unlock()
 
         if logDue {
-            NSLog("[Veyra] perf cap=%.0f content=%.0f shown=%.0f gpu=%.2fms lat=%.1fms ptsLat=%.1fms passes=%d out=%@ sr=%@ fg=%@ drops=%llu dup=%llu edr=%.2f",
-                  snap.captureFPS, snap.uniqueContentFPS, snap.presentedFPS, snap.totalGpuMs, snap.latencyMs, snap.captureToGlassMs, snap.gpuPasses,
+            NSLog("[Veyra] perf cap=%.0f content=%.0f shown=%.0f scanout=%.0f low1%%=%.0f p99=%.1fms gpu=%.2fms lat=%.1fms ptsLat=%.1fms fgE2E=%.1fms fgProc=%.1fms passes=%d out=%@ sr=%@ fg=%@ drops=%llu dup=%llu edr=%.2f",
+                  snap.captureFPS, snap.uniqueContentFPS, snap.presentedFPS, snap.scanoutFPS, snap.scanoutOnePercentLowFPS, snap.presentP99Ms,
+                  snap.totalGpuMs, snap.latencyMs, snap.captureToGlassMs, snap.fgMs, snap.fgProcessMs, snap.gpuPasses,
                   snap.outputResolution, snap.srBackend, snap.fgStatus, snap.pacerDrops, snap.duplicateFramesSkipped, snap.edrHeadroom)
         }
         DispatchQueue.main.async { [weak self] in
@@ -1459,11 +1616,17 @@ public final class MetalEnhancementEngine: NSObject {
         return count > 0 ? total / Double(count) : nil
     }
 
-    // Exposed for tests: pacer access under the engine lock.
+    // Exposed for tests: pacer & latency gate access under the engine lock.
     func withPacer<T>(_ body: (FramePacer<EngineFrame>) -> T) -> T {
         stateLock.lock()
         defer { stateLock.unlock() }
         return body(pacer)
+    }
+
+    func withLatencyGate<T>(_ body: (FrameLatencyGate) -> T) -> T {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return body(fgLatencyGate)
     }
 
     private static func textureToNSImage(_ tex: MTLTexture) -> NSImage? {
@@ -1494,6 +1657,7 @@ public final class MetalEnhancementEngine: NSObject {
     }
 
     public func shutdown() {
+        traceLogger.flush()
         vtML.shutdown()
     }
 }

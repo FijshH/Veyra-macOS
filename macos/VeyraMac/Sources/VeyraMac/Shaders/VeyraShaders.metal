@@ -694,10 +694,48 @@ struct PresentParams {
     float2 uvScale;       // aspect-fit/fill scale
     float2 uvOffset;      // aspect-fit/fill offset
     uint  enhancedGamma;  // 1 = enhanced texture is sRGB-gamma encoded (perceptual path)
-    uint  bicubic;        // 1 = Catmull-Rom resample (window not 1:1), 0 = exact bilinear
+    uint  resampleMode;   // 0 = exact bilinear (1:1), 1 = Catmull-Rom (upscale/warp), 2 = Lanczos-2 AA (downscale)
     float panoWarp;       // non-linear center-preserving warp (>0 warps X for 16:9->16:10, <0 warps Y)
     uint  _pad1;
 };
+
+// Lanczos-2 AA downscale filter (ported from upstream Veyra v2.2.2) to keep fine edges crisp when
+// downscaling (e.g. 1440p/4K output shown inside a smaller window).
+inline float lanczos2Weight(float x) {
+    float ax = fabs(x);
+    if (ax < 1e-4) return 1.0;
+    if (ax >= 2.0) return 0.0;
+    constexpr float kPi = 3.14159265359;
+    float px = kPi * ax;
+    return (sin(px) / px) * (sin(px * 0.5) / (px * 0.5));
+}
+
+inline float3 sampleLanczos2Downscale(texture2d<float, access::sample> tex, float2 uv, float2 scaleRatio) {
+    constexpr sampler linSamp(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 texSize = float2(tex.get_width(), tex.get_height());
+    // Widen filter support by the reciprocal downscale factor (anti-aliasing).
+    float2 radiusScale = clamp(1.0 / max(scaleRatio, float2(0.1)), float2(1.0), float2(3.0));
+    float2 samplePos = uv * texSize - 0.5;
+    float2 base = floor(samplePos);
+    float3 acc = 0.0;
+    float wSum = 0.0;
+    for (int j = -2; j <= 3; ++j) {
+        float dy = (base.y + float(j) - samplePos.y) / radiusScale.y;
+        float wy = lanczos2Weight(dy);
+        if (wy == 0.0) continue;
+        float ty = (base.y + float(j) + 0.5) / texSize.y;
+        for (int i = -2; i <= 3; ++i) {
+            float dx = (base.x + float(i) - samplePos.x) / radiusScale.x;
+            float wx = lanczos2Weight(dx);
+            float w = wx * wy;
+            if (w == 0.0) continue;
+            float tx = (base.x + float(i) + 0.5) / texSize.x;
+            acc += tex.sample(linSamp, float2(tx, ty)).rgb * w;
+            wSum += w;
+        }
+    }
+    return max(acc / max(wSum, 1e-5), 0.0);
+}
 
 // 9-tap Catmull-Rom bicubic using bilinear taps (sharp window scaling without bilinear blur).
 inline float3 sampleCatmullRom(texture2d<float, access::sample> tex, float2 uv) {
@@ -766,6 +804,8 @@ fragment float4 presentFragment(
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
+    // Compute derivatives in uniform control flow for Lanczos-2 AA downscaling.
+    float2 uvDeriv = max(fwidth(uv), float2(1e-6));
 
     float3 rgb;
     if (p.showOriginal != 0 || (p.splitEnabled != 0 && in.uv.x < p.splitPos)) {
@@ -777,7 +817,15 @@ fragment float4 presentFragment(
         if (p.splitEnabled != 0 && fabs(in.uv.x - p.splitPos) < 0.0018) {
             return float4(1.0, 0.85, 0.25, 1.0);
         }
-        rgb = p.bicubic != 0 ? sampleCatmullRom(enhancedTex, uv) : enhancedTex.sample(linSamp, uv).rgb;
+        if (p.resampleMode == 2) {
+            float2 srcDims = float2(float(enhancedTex.get_width()), float(enhancedTex.get_height()));
+            float2 scaleRatio = 1.0 / max(uvDeriv * srcDims, float2(1e-4));
+            rgb = sampleLanczos2Downscale(enhancedTex, uv, scaleRatio);
+        } else if (p.resampleMode == 1) {
+            rgb = sampleCatmullRom(enhancedTex, uv);
+        } else {
+            rgb = enhancedTex.sample(linSamp, uv).rgb;
+        }
         if (p.enhancedGamma != 0) {
             rgb = srgbToLinear(rgb);
         }

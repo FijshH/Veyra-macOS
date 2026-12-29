@@ -351,6 +351,184 @@ final class VeyraCoreTests: XCTestCase {
         XCTAssertEqual(EnhancementSettings.gta6XboxSeriesS60fps.frameGen, .vtLowLatency2x)
         XCTAssertTrue(EnhancementSettings.gta6XboxSeriesS60fps.deduplicate60To30)
     }
+
+    // MARK: - Issue #2, #3 & Upstream v2.2.2–v2.2.7 regression tests
+
+    func testFrameLatencyGateBypassAndWarmup() {
+        let gate = FrameLatencyGate()
+        let refresh60 = 1.0 / 60.0
+
+        // M3 Pro / M5 fast latency (11.8 ms) must never bypass.
+        for _ in 0..<40 {
+            XCTAssertFalse(gate.recordSample(endToEndMs: 11.8, processMs: 10.2, refreshInterval: refresh60))
+        }
+        XCTAssertFalse(gate.isBypassed)
+        XCTAssertEqual(gate.emaEndToEndMs, 11.8, accuracy: 0.2)
+
+        // M6 Mac mini slow latency (18.3 ms > 17.0 ms budget at 60 Hz) must bypass after warm-up + eval.
+        gate.reset()
+        var triggeredCount = 0
+        for _ in 0..<5 {
+            // Even a massive 45 ms warmup spike during model load must be ignored.
+            XCTAssertFalse(gate.recordSample(endToEndMs: 45.0, processMs: 44.0, refreshInterval: refresh60))
+            // Wait: samples 4 and 5 are after warmupSamples (3), but before evaluationSamples (16).
+        }
+        XCTAssertFalse(gate.isBypassed)
+        for _ in 0..<25 {
+            if gate.recordSample(endToEndMs: 18.3, processMs: 17.5, refreshInterval: refresh60) {
+                triggeredCount += 1
+            }
+        }
+        XCTAssertEqual(triggeredCount, 1, "bypass transition should fire exactly once")
+        XCTAssertTrue(gate.isBypassed)
+        XCTAssertTrue(gate.bypassReason?.contains("60 Hz") == true, "reason should mention refresh rate: \(String(describing: gate.bypassReason))")
+
+        // Reset restores normal probing (non-sticky recovery, upstream v2.2.4).
+        gate.reset()
+        XCTAssertFalse(gate.isBypassed)
+        XCTAssertNil(gate.bypassReason)
+
+        // When disabled, EMA is still measured but bypass never engages.
+        gate.enabled = false
+        for _ in 0..<30 {
+            XCTAssertFalse(gate.recordSample(endToEndMs: 19.0, processMs: 18.0, refreshInterval: refresh60))
+        }
+        XCTAssertFalse(gate.isBypassed)
+        XCTAssertEqual(gate.emaEndToEndMs, 19.0, accuracy: 0.2)
+    }
+
+    func testFramePacerHoldCadenceEven30Fps() {
+        let pacer = FramePacer<Int>()
+        pacer.displayInterval = 1.0 / 60.0
+        pacer.holdCadence = true
+        pacer.latestOnly = false
+
+        var shown: [(UInt64, Double)] = []
+        var seq: UInt64 = 0
+        var nextFrameTime = 0.0
+        var rng = SplitMix(seed: 42)
+        for tick in 0..<180 {
+            let now = Double(tick) / 60.0
+            if now >= nextFrameTime {
+                seq += 1
+                pacer.noteRealTimestamp(now)
+                pacer.submitReal(Int(seq), seq: seq, now: now, interpolationRequested: false)
+                nextFrameTime += (1.0 / 30.0) + (rng.nextDouble() - 0.5) * 0.006
+            }
+            if let f = pacer.dequeue(now: now) {
+                shown.append((f.seq, now))
+            }
+        }
+        XCTAssertGreaterThanOrEqual(shown.count, 80)
+        for i in 1..<shown.count {
+            XCTAssertGreaterThan(shown[i].0, shown[i - 1].0)
+            let dtMs = (shown[i].1 - shown[i - 1].1) * 1000.0
+            XCTAssertGreaterThanOrEqual(dtMs, 30.0, "hold mode must not show consecutive 30fps frames only 16.7ms apart")
+            XCTAssertLessThanOrEqual(dtMs, 52.0, "hold mode cadence stayed bounded")
+        }
+    }
+
+    func testScanoutMetricsFPSOnePercentLowAndP99() {
+        let smooth = ScanoutMetrics()
+        for i in 0..<120 {
+            smooth.record(presentedTime: 100.0 + Double(i) / 60.0)
+        }
+        XCTAssertGreaterThanOrEqual(smooth.scanoutFPS(), 59.0)
+        XCTAssertEqual(smooth.p99IntervalMs(), 16.67, accuracy: 0.5)
+        XCTAssertEqual(smooth.onePercentLowFPS(), 60.0, accuracy: 2.0)
+        XCTAssertEqual(smooth.percentOver(ms: 22.0), 0.0, accuracy: 0.01)
+
+        // Reproduce issue #3 alternating 33.3 ms / 16.7 ms judder.
+        let judder = ScanoutMetrics()
+        var t = 200.0
+        for i in 0..<120 {
+            judder.record(presentedTime: t)
+            t += (i % 2 == 0) ? (1.0 / 30.0) : (1.0 / 60.0)
+        }
+        XCTAssertGreaterThan(judder.percentOver(ms: 22.0), 45.0)
+        XCTAssertGreaterThan(judder.p99IntervalMs(), 32.0)
+        XCTAssertLessThan(judder.onePercentLowFPS(), 32.0)
+    }
+
+    func testCaptureFormatPresetPersistenceMatching() {
+        let formats = [
+            CaptureFormatPreset(id: "3840x2160@60", width: 3840, height: 2160, maxFPS: 60),
+            CaptureFormatPreset(id: "1920x1080@60", width: 1920, height: 1080, maxFPS: 60),
+            CaptureFormatPreset(id: "1920x1080@30", width: 1920, height: 1080, maxFPS: 30),
+        ]
+        XCTAssertEqual(
+            CaptureFormatPreset.matchSaved(in: formats, formatID: "1920x1080@60", width: 1920, height: 1080, fps: 60)?.id,
+            "1920x1080@60"
+        )
+        // Changed ID (e.g. USB reconnect / Elgato firmware update) falls back to dimensions + FPS.
+        XCTAssertEqual(
+            CaptureFormatPreset.matchSaved(in: formats, formatID: "legacy-id", width: 1920, height: 1080, fps: 59.94)?.id,
+            "1920x1080@60"
+        )
+        XCTAssertEqual(
+            CaptureFormatPreset.matchSaved(in: formats, formatID: "", width: 1920, height: 1080, fps: 30)?.id,
+            "1920x1080@30"
+        )
+        XCTAssertNil(CaptureFormatPreset.matchSaved(in: formats, formatID: "", width: 0, height: 0, fps: 0))
+    }
+
+    func testSettingsSchema3MigrationPreservesUserChoicesAndPersistsCapture() throws {
+        let v3 = """
+        {"schemaVersion":3,"sharpen":0.35,"superResolution":"MetalFX Spatial → 4K (2160p)","audioVolume":0.72,"aspectMode":"Panoramic 16:10 (1:1 Center · Zero Crop)"}
+        """
+        let migrated = try JSONDecoder().decode(EnhancementSettings.self, from: v3.data(using: .utf8)!).migrated()
+        XCTAssertEqual(migrated.schemaVersion, EnhancementSettings.currentSchemaVersion)
+        XCTAssertEqual(migrated.sharpen, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(migrated.superResolution, .metalFXSpatial4K)
+        XCTAssertEqual(migrated.aspectMode, .panoramic)
+        XCTAssertEqual(migrated.audioVolume, 0.72, accuracy: 1e-6)
+        XCTAssertTrue(migrated.autoBypassSlowFrameGen)
+        XCTAssertEqual(migrated.frameGenFallback, .passthrough)
+
+        var saved = migrated
+        saved.preferredCaptureDeviceID = "ELGATO-4KX-001"
+        saved.preferredCaptureDeviceName = "Elgato 4K X"
+        saved.preferredCaptureFormatID = "1920x1080@60"
+        saved.preferredCaptureWidth = 1920
+        saved.preferredCaptureHeight = 1080
+        saved.preferredCaptureFPS = 60
+        let roundTrip = try JSONDecoder().decode(EnhancementSettings.self, from: JSONEncoder().encode(saved)).migrated()
+        XCTAssertEqual(roundTrip.preferredCaptureDeviceID, "ELGATO-4KX-001")
+        XCTAssertEqual(roundTrip.preferredCaptureFormatID, "1920x1080@60")
+        XCTAssertEqual(roundTrip.preferredCaptureWidth, 1920)
+        XCTAssertEqual(roundTrip.preferredCaptureHeight, 1080)
+        XCTAssertEqual(roundTrip.preferredCaptureFPS, 60)
+
+        // Capture preferences must not trigger GPU pipeline invalidation.
+        XCTAssertEqual(
+            MetalEnhancementEngine.processingRelevant(migrated),
+            MetalEnhancementEngine.processingRelevant(saved)
+        )
+    }
+
+    func testFrameTraceLoggerWritesCSV() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("veyra-trace-\(UUID()).csv")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let logger = FrameTraceLogger(path: tmp.path)
+        XCTAssertTrue(logger.isEnabled)
+        logger.log(event: "REAL", hostTime: 1.0, ptsSec: 1.0, seq: 1, refreshMs: 16.667, note: "fg")
+        logger.log(event: "BYPASS", hostTime: 2.0, seq: 19, fgEndToEndMs: 18.3, fgProcessMs: 17.5, refreshMs: 16.667, note: "slow,test")
+        logger.flush()
+        let content = try String(contentsOf: tmp, encoding: .utf8)
+        let lines = content.split(separator: "\n")
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertTrue(lines[0].hasPrefix("event,host_ms,"))
+        XCTAssertTrue(lines[1].hasPrefix("REAL,"))
+        XCTAssertTrue(lines[2].hasPrefix("BYPASS,"))
+        XCTAssertTrue(lines[2].contains("slow;test"), "commas in notes must be sanitized for CSV")
+    }
+
+    func testResampleModeSelection() {
+        XCTAssertEqual(MetalEnhancementEngine.selectResampleMode(scaleRatioX: 1.0, scaleRatioY: 1.0, panoWarp: 0), 0)
+        XCTAssertEqual(MetalEnhancementEngine.selectResampleMode(scaleRatioX: 1.33, scaleRatioY: 1.33, panoWarp: 0), 1)
+        XCTAssertEqual(MetalEnhancementEngine.selectResampleMode(scaleRatioX: 0.5, scaleRatioY: 0.5, panoWarp: 0), 2)
+        XCTAssertEqual(MetalEnhancementEngine.selectResampleMode(scaleRatioX: 1.0, scaleRatioY: 1.0, panoWarp: 0.1), 1)
+    }
 }
 
 // MARK: - GPU pipeline tests (Apple Silicon)
@@ -670,5 +848,70 @@ final class VeyraGPUTests: XCTestCase {
                 XCTAssertEqual(out.height, 1600, "16:10 mode \(mode) should upscale directly to 1600p")
             }
         }
+    }
+
+    func testLanczos2DownscalePresentShaderCompilesAndIsClean() throws {
+        // Compile VeyraShaders.metal and execute presentFragment with resampleMode = 2 (Lanczos-2 AA downscale)
+        let url = try XCTUnwrap(Bundle.module.url(forResource: "VeyraShaders", withExtension: "metal"))
+        let src = try String(contentsOf: url, encoding: .utf8)
+        let opts = MTLCompileOptions()
+        opts.mathMode = .relaxed
+        let lib = try device.makeLibrary(source: src, options: opts)
+        let rpDesc = MTLRenderPipelineDescriptor()
+        rpDesc.vertexFunction = lib.makeFunction(name: "presentVertex")
+        rpDesc.fragmentFunction = lib.makeFunction(name: "presentFragment")
+        rpDesc.colorAttachments[0].pixelFormat = .rgba16Float
+        let pso = try device.makeRenderPipelineState(descriptor: rpDesc)
+
+        let srcDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 2560, height: 1440, mipmapped: false)
+        srcDesc.usage = [.shaderRead, .shaderWrite]
+        srcDesc.storageMode = .shared
+        let srcTex = try XCTUnwrap(device.makeTexture(descriptor: srcDesc))
+        var input = [Float16](repeating: Float16(0.5), count: 2560 * 1440 * 4)
+        for y in 0..<1440 {
+            for x in 0..<2560 {
+                let v = Float16(((x / 8) + (y / 8)) % 2 == 0 ? 0.85 : 0.15)
+                let i = (y * 2560 + x) * 4
+                input[i] = v; input[i + 1] = v; input[i + 2] = v; input[i + 3] = 1.0
+            }
+        }
+        srcTex.replace(region: MTLRegionMake2D(0, 0, 2560, 1440), mipmapLevel: 0, withBytes: input, bytesPerRow: 2560 * 8)
+
+        let dstDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 1280, height: 720, mipmapped: false)
+        dstDesc.usage = [.renderTarget, .shaderRead]
+        dstDesc.storageMode = .shared
+        let dstTex = try XCTUnwrap(device.makeTexture(descriptor: dstDesc))
+
+        var params = PresentParamsGPU(
+            splitPos: 0.5, splitEnabled: 0, showOriginal: 0, edrOutput: 1,
+            uvScale: SIMD2<Float>(1, 1), uvOffset: SIMD2<Float>(0, 0),
+            enhancedGamma: 0, resampleMode: 2, panoWarp: 0
+        )
+        let queue = try XCTUnwrap(device.makeCommandQueue())
+        let cb = try XCTUnwrap(queue.makeCommandBuffer())
+        let rp = MTLRenderPassDescriptor()
+        rp.colorAttachments[0].texture = dstTex
+        rp.colorAttachments[0].loadAction = .dontCare
+        rp.colorAttachments[0].storeAction = .store
+        let enc = try XCTUnwrap(cb.makeRenderCommandEncoder(descriptor: rp))
+        enc.setRenderPipelineState(pso)
+        enc.setFragmentTexture(srcTex, index: 0)
+        enc.setFragmentTexture(srcTex, index: 1)
+        enc.setFragmentBytes(&params, length: MemoryLayout<PresentParamsGPU>.stride, index: 0)
+        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        enc.endEncoding()
+        cb.commit()
+        cb.waitUntilCompleted()
+
+        var out = [Float16](repeating: 0, count: 1280 * 720 * 4)
+        dstTex.getBytes(&out, bytesPerRow: 1280 * 8, from: MTLRegionMake2D(0, 0, 1280, 720), mipmapLevel: 0)
+        var bad = 0
+        var sum = 0.0
+        for i in 0..<(1280 * 720) {
+            let v = Float(out[i * 4])
+            if !v.isFinite || v < 0 { bad += 1 } else { sum += Double(v) }
+        }
+        XCTAssertEqual(bad, 0, "Lanczos-2 AA downscale must not emit NaN/negative pixels")
+        XCTAssertEqual(sum / Double(1280 * 720), 0.5, accuracy: 0.05, "checkerboard mean preserved")
     }
 }

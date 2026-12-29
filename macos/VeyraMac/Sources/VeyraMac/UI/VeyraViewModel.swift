@@ -87,6 +87,11 @@ public final class VeyraViewModel: ObservableObject {
                 self?.captureFormat = fmt
             }
         }
+        captureManager.onDeviceEvent = { [weak self] msg in
+            Task { @MainActor in
+                self?.showToast(msg)
+            }
+        }
 
         refreshDevicesAndStart()
     }
@@ -95,22 +100,45 @@ public final class VeyraViewModel: ObservableObject {
         videoDevices = captureManager.discoverVideoDevices()
         audioDevices = audioMonitor.discoverAudioInputDevices()
 
-        if let firstCard = videoDevices.first(where: \.isExternalCaptureCard) ?? videoDevices.first {
-            selectedVideoDeviceID = firstCard.id
-            availableFormats = captureManager.availableFormats(forDeviceID: firstCard.id)
-            if let f1080p60 = availableFormats.first(where: { $0.width == 1920 && $0.height == 1080 && $0.maxFPS >= 59 })
+        // Prefer the user's saved capture card (exact ID first, then name) before falling back
+        // to the first external capture card (fixes issue #2 format/device reset across restarts).
+        let preferredCard = videoDevices.first(where: {
+            !settings.preferredCaptureDeviceID.isEmpty && $0.id == settings.preferredCaptureDeviceID
+        }) ?? videoDevices.first(where: {
+            !settings.preferredCaptureDeviceName.isEmpty && $0.name == settings.preferredCaptureDeviceName
+        }) ?? videoDevices.first(where: \.isExternalCaptureCard) ?? videoDevices.first
+
+        if let card = preferredCard {
+            selectedVideoDeviceID = card.id
+            availableFormats = captureManager.availableFormats(forDeviceID: card.id)
+            let savedFormat = CaptureFormatPreset.matchSaved(
+                in: availableFormats,
+                formatID: settings.preferredCaptureFormatID,
+                width: settings.preferredCaptureWidth,
+                height: settings.preferredCaptureHeight,
+                fps: settings.preferredCaptureFPS
+            )
+            let chosenFormat = savedFormat
+                ?? availableFormats.first(where: { $0.width == 1920 && $0.height == 1080 && $0.maxFPS >= 59 })
                 ?? availableFormats.first(where: { $0.width == 1920 && $0.height == 1080 })
-                ?? availableFormats.first {
-                selectedFormatID = f1080p60.id
+                ?? availableFormats.first
+            if let fmt = chosenFormat {
+                selectedFormatID = fmt.id
             }
         }
 
-        if let firstAudio = audioDevices.first(where: \.isCaptureCard) ?? audioDevices.first {
-            selectedAudioDeviceID = firstAudio.id
+        let preferredAudio = audioDevices.first(where: {
+            !settings.preferredAudioDeviceID.isEmpty && $0.id == settings.preferredAudioDeviceID
+        }) ?? audioDevices.first(where: {
+            !settings.preferredAudioDeviceName.isEmpty && $0.name == settings.preferredAudioDeviceName
+        }) ?? audioDevices.first(where: \.isCaptureCard) ?? audioDevices.first
+
+        if let audio = preferredAudio {
+            selectedAudioDeviceID = audio.id
         }
 
         // Request camera/mic permissions if needed, then start capture or test pattern
-        if !selectedVideoDeviceID.isEmpty && videoDevices.contains(where: \.isExternalCaptureCard) {
+        if !selectedVideoDeviceID.isEmpty && videoDevices.contains(where: { $0.id == selectedVideoDeviceID && ($0.isExternalCaptureCard || $0.id == settings.preferredCaptureDeviceID) }) {
             sourceKind = .captureCard
             startSelectedCapture()
         } else {
@@ -153,9 +181,9 @@ public final class VeyraViewModel: ObservableObject {
             return
         }
         let fmt = availableFormats.first(where: { $0.id == selectedFormatID })
-        let w = fmt?.width ?? 1920
-        let h = fmt?.height ?? 1080
-        let fps = fmt?.maxFPS ?? 60.0
+        let w = fmt?.width ?? (settings.preferredCaptureWidth > 0 ? settings.preferredCaptureWidth : 1920)
+        let h = fmt?.height ?? (settings.preferredCaptureHeight > 0 ? settings.preferredCaptureHeight : 1080)
+        let fps = fmt?.maxFPS ?? (settings.preferredCaptureFPS > 0 ? settings.preferredCaptureFPS : 60.0)
 
         AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
             Task { @MainActor in
@@ -190,11 +218,28 @@ public final class VeyraViewModel: ObservableObject {
 
     public func selectVideoDevice(_ id: String) {
         selectedVideoDeviceID = id
-        availableFormats = captureManager.availableFormats(forDeviceID: id)
-        if let f = availableFormats.first(where: { $0.width == 1920 && $0.height == 1080 && $0.maxFPS >= 59 })
-            ?? availableFormats.first {
-            selectedFormatID = f.id
+        if let dev = videoDevices.first(where: { $0.id == id }) {
+            settings.preferredCaptureDeviceID = dev.id
+            settings.preferredCaptureDeviceName = dev.name
         }
+        availableFormats = captureManager.availableFormats(forDeviceID: id)
+        let chosen = CaptureFormatPreset.matchSaved(
+            in: availableFormats,
+            formatID: settings.preferredCaptureFormatID,
+            width: settings.preferredCaptureWidth,
+            height: settings.preferredCaptureHeight,
+            fps: settings.preferredCaptureFPS
+        )
+        ?? availableFormats.first(where: { $0.width == 1920 && $0.height == 1080 && $0.maxFPS >= 59 })
+        ?? availableFormats.first
+        if let f = chosen {
+            selectedFormatID = f.id
+            settings.preferredCaptureFormatID = f.id
+            settings.preferredCaptureWidth = f.width
+            settings.preferredCaptureHeight = f.height
+            settings.preferredCaptureFPS = f.maxFPS
+        }
+        Self.writeSettings(settings)
         if sourceKind == .captureCard {
             startSelectedCapture()
         }
@@ -202,6 +247,17 @@ public final class VeyraViewModel: ObservableObject {
 
     public func selectFormat(_ id: String) {
         selectedFormatID = id
+        if let fmt = availableFormats.first(where: { $0.id == id }) {
+            if let dev = videoDevices.first(where: { $0.id == selectedVideoDeviceID }) {
+                settings.preferredCaptureDeviceID = dev.id
+                settings.preferredCaptureDeviceName = dev.name
+            }
+            settings.preferredCaptureFormatID = fmt.id
+            settings.preferredCaptureWidth = fmt.width
+            settings.preferredCaptureHeight = fmt.height
+            settings.preferredCaptureFPS = fmt.maxFPS
+            Self.writeSettings(settings)
+        }
         if sourceKind == .captureCard {
             startSelectedCapture()
         }
@@ -209,9 +265,27 @@ public final class VeyraViewModel: ObservableObject {
 
     public func selectAudioDevice(_ id: String) {
         selectedAudioDeviceID = id
+        if let dev = audioDevices.first(where: { $0.id == id }) {
+            settings.preferredAudioDeviceID = dev.id
+            settings.preferredAudioDeviceName = dev.name
+            Self.writeSettings(settings)
+        }
         if sourceKind == .captureCard && settings.audioMonitoringEnabled {
             audioMonitor.startMonitoring(deviceID: id, volume: settings.audioVolume, enabled: true)
         }
+    }
+
+    public func retryFrameGeneration() {
+        engine?.retryFrameGeneration()
+        showToast("Re-probing Apple ML Frame Generation…")
+    }
+
+    public func cycleSuperResolution() {
+        let modes: [SuperResolutionMode] = [.off, .metalFXSpatial1440p, .metalFXSpatial4K]
+        let idx = modes.firstIndex(of: settings.superResolution) ?? 0
+        let next = modes[(idx + 1) % modes.count]
+        settings.superResolution = next
+        showToast("SR: \(next.rawValue)")
     }
 
     public func setAudioMonitoring(_ enabled: Bool) {
@@ -229,13 +303,23 @@ public final class VeyraViewModel: ObservableObject {
 
     public func applyPreset(_ preset: EnhancementSettings, name: String) {
         var next = preset
-        // Preserve user's audio, display aspect & LUT path unless passthrough
+        // Preserve user's audio, display aspect, capture preferences & LUT path unless passthrough
         next.audioMonitoringEnabled = settings.audioMonitoringEnabled
         next.audioVolume = settings.audioVolume
         next.showTelemetryHUD = settings.showTelemetryHUD
         next.displaySync = settings.displaySync
         next.aspectMode = settings.aspectMode
         next.hideFloatingBarInCinema = settings.hideFloatingBarInCinema
+        next.autoBypassSlowFrameGen = settings.autoBypassSlowFrameGen
+        next.frameGenFallback = settings.frameGenFallback
+        next.preferredCaptureDeviceID = settings.preferredCaptureDeviceID
+        next.preferredCaptureDeviceName = settings.preferredCaptureDeviceName
+        next.preferredCaptureFormatID = settings.preferredCaptureFormatID
+        next.preferredCaptureWidth = settings.preferredCaptureWidth
+        next.preferredCaptureHeight = settings.preferredCaptureHeight
+        next.preferredCaptureFPS = settings.preferredCaptureFPS
+        next.preferredAudioDeviceID = settings.preferredAudioDeviceID
+        next.preferredAudioDeviceName = settings.preferredAudioDeviceName
         if !settings.lutPath.isEmpty && name != "Original" {
             next.lutPath = settings.lutPath
             next.lutStrength = settings.lutStrength
@@ -282,23 +366,35 @@ public final class VeyraViewModel: ObservableObject {
     public func takeScreenshot() {
         engine?.captureScreenshot { [weak self] image in
             guard let self = self, let image = image,
-                  let tiff = image.tiffRepresentation,
-                  let rep = NSBitmapImageRep(data: tiff),
-                  let png = rep.representation(using: .png, properties: [:]) else {
+                  let tiff = image.tiffRepresentation else {
                 self?.showToast("Screenshot failed")
                 return
             }
-            let pics = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first!
-            let dir = pics.appendingPathComponent("Veyra", isDirectory: true)
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-            let url = dir.appendingPathComponent("Veyra_\(formatter.string(from: Date())).png")
-            do {
-                try png.write(to: url)
-                self.showToast("Saved PNG → ~/Pictures/Veyra/\(url.lastPathComponent)")
-            } catch {
-                self.showToast("Save error: \(error.localizedDescription)")
+            // Move PNG encoding & disk write off the main thread (upstream v2.2.2) so capture never hitches.
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let rep = NSBitmapImageRep(data: tiff),
+                      let png = rep.representation(using: .png, properties: [:]) else {
+                    Task { @MainActor in self?.showToast("Screenshot encoding failed") }
+                    return
+                }
+                let pics = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first!
+                let dir = pics.appendingPathComponent("Veyra", isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let formatter = DateFormatter()
+                formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+                let url = dir.appendingPathComponent("Veyra_\(formatter.string(from: Date())).png")
+                do {
+                    try png.write(to: url, options: .atomic)
+                    let name = url.lastPathComponent
+                    Task { @MainActor in
+                        self?.showToast("Saved PNG → ~/Pictures/Veyra/\(name)")
+                    }
+                } catch {
+                    let msg = error.localizedDescription
+                    Task { @MainActor in
+                        self?.showToast("Save error: \(msg)")
+                    }
+                }
             }
         }
     }

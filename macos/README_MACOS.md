@@ -31,16 +31,21 @@ Adds **Veyra Enhancement** directly inside OBS Studio's Video Filters for your c
 
 ## Build & Install
 
+Requires **full Xcode** (not just Command Line Tools — SwiftUI macros require Xcode) and **Swift 6.2+**:
+
 ```bash
-cd ~/Projects/Veyra-NRVideo
-chmod +x macos/build-all.sh macos/obs-plugin/build-obs-plugin.sh
+sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+sudo xcodebuild -runFirstLaunch
+cd ~/Projects/Veyra-macOS
+chmod +x macos/build-all.sh macos/package-dmg.sh macos/obs-plugin/build-obs-plugin.sh
 ./macos/build-all.sh
 ```
 
-Launch with Apple's native Metal Performance HUD (also compatible with GPTK / Metal 4 diagnostics):
+Launch with Apple's native Metal Performance HUD (also compatible with GPTK / Metal 4 diagnostics) or optional per-frame CSV tracing:
 
 ```bash
-MTL_HUD_ENABLED=1 open ~/Projects/Veyra-NRVideo/dist/Veyra.app
+MTL_HUD_ENABLED=1 open ~/Projects/Veyra-macOS/dist/Veyra.app
+VEYRA_FRAME_LOG=/tmp/veyra-trace.csv open ~/Projects/Veyra-macOS/dist/Veyra.app
 ```
 
 ## Recommended Setup for GTA 6 on Xbox Series S + MacBook Air M5
