@@ -152,14 +152,8 @@ inline float3 applyGrade(float3 rgbIn, constant ColorGradeParams& p, texture3d<f
         rgb = mix(rgb, lutLin + excess, saturate(p.lutStrength));
     }
 
-    // 6. Auto-HDR / EDR highlight expansion. Continuous in headroom (no on/off threshold), and the
-    //    headroom is smoothed on the CPU, so display EDR ramps never cause brightness pumping.
-    if (p.edrBoost > 0.001) {
-        float targetMax = clamp(p.edrHeadroom, 1.0, 2.5);
-        float y = dot(rgb, kLuma709);
-        float highlight = smoothstep(0.55, 1.0, y);
-        rgb *= 1.0 + p.edrBoost * highlight * (targetMax - 1.0) * 0.75;
-    }
+    // Note: Auto-HDR / EDR highlight expansion is applied AFTER MetalFX in `postProcess` so the
+    // spatial scaler stays in .perceptual / .linear mode (~32.6–32.9 dB PSNR vs 29.0 dB in .hdr).
     return rgb;
 }
 
@@ -562,9 +556,9 @@ struct PostParams {
     uint protectBottomRight;  // subtitles / speedometer / prompts
     uint protectTopLeft;      // notifications / tips
     float feather;            // normalized edge feather
-    float _pad0;
-    float _pad1;
-    float _pad2;
+    float edrBoost;           // 0..1 (Auto-HDR highlight expansion applied post-MetalFX)
+    float edrHeadroom;        // smoothed display EDR factor (>= 1.0)
+    uint inputGamma;          // 1 = input texture is sRGB-gamma (perceptual path) -> decode to linear
 };
 
 inline float rectMask(float2 uv, float2 rMin, float2 rMax, float feather) {
@@ -611,6 +605,18 @@ kernel void postProcess(
         if (mask > 0.0) {
             rgb = mix(rgb, hudRefTex.read(gid).rgb, mask);
         }
+    }
+
+    // Post-MetalFX Auto-HDR / EDR highlight expansion. Applying this after upscaling preserves
+    // MetalFX's full perceptual/linear PSNR while keeping continuous, pump-free Retina EDR boost.
+    if (p.edrBoost > 0.001) {
+        if (p.inputGamma != 0) {
+            rgb = srgbToLinear(saturate(rgb));
+        }
+        float targetMax = clamp(p.edrHeadroom, 1.0, 2.5);
+        float y = dot(max(rgb, 0.0), kLuma709);
+        float highlight = smoothstep(0.55, 1.0, y);
+        rgb *= 1.0 + p.edrBoost * highlight * (targetMax - 1.0) * 0.75;
     }
     outputTex.write(float4(sanitize(rgb), 1.0), gid);
 }

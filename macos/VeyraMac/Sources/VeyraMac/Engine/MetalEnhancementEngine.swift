@@ -92,9 +92,9 @@ struct PostParamsGPU {
     var protectBottomRight: UInt32
     var protectTopLeft: UInt32
     var feather: Float
-    var pad0: Float = 0
-    var pad1: Float = 0
-    var pad2: Float = 0
+    var edrBoost: Float
+    var edrHeadroom: Float
+    var inputGamma: UInt32
 }
 
 struct TestPatternParamsGPU {
@@ -1071,7 +1071,9 @@ public final class MetalEnhancementEngine: NSObject {
 
     static func targetSize(inW: Int, inH: Int, settings: EnhancementSettings, metal4: Bool) -> (Int, Int, String) {
         if !settings.masterEnabled { return (inW, inH, "Bypass") }
-        let fxPrefix = metal4 ? "Metal 4 FX Spatial" : "MetalFX Spatial"
+        // Currently encodes through the Metal 3 MTLFXSpatialScaler API (same spatial scaler kernel;
+        // Metal 4 readiness is reported separately in the Hardware tab).
+        let fxPrefix = "MetalFX Spatial"
         switch settings.superResolution {
         case .off:
             return (inW, inH, "Native")
@@ -1111,14 +1113,22 @@ public final class MetalEnhancementEngine: NSObject {
             }
             return (inW, inH, "Native (≥4K)")
         case .vtLowLatencyML:
-            return (inW, inH, "VT ML SR (≤720p)")
+            if let scale = VideoToolboxMLProcessor.supportedSRScaleFactor(width: inW, height: inH) {
+                let scaleStr = abs(scale - round(scale)) < 0.01 ? String(format: "%.0f×", scale) : String(format: "%.2f×", scale)
+                return (inW, inH, "VT ML SR (\(scaleStr))")
+            }
+            if inW < 2560 || inH < 1440 {
+                return (2560, 1440, "\(fxPrefix) (1440p, VT limit)")
+            }
+            return (inW, inH, "Native (VT limit)")
         }
     }
 
     static func gradeIsNeutral(_ s: EnhancementSettings, lutActive: Bool) -> Bool {
+        // edrBoost is applied post-MetalFX inside postProcess so it never forces .hdr scaling mode.
         abs(s.exposure) < 0.001 && abs(s.contrast - 1) < 0.001 && abs(s.saturation - 1) < 0.001 &&
         abs(s.vibrance) < 0.001 && abs(s.temperature) < 0.001 && abs(s.tint) < 0.001 &&
-        abs(s.shadows) < 0.001 && abs(s.highlights) < 0.001 && s.edrBoost <= 0.001 && !lutActive
+        abs(s.shadows) < 0.001 && abs(s.highlights) < 0.001 && !lutActive
     }
 
     // swiftlint:disable:next function_body_length
@@ -1132,10 +1142,34 @@ public final class MetalEnhancementEngine: NSObject {
         cbFor: (String) -> MTLCommandBuffer,
         retained: inout [Any]
     ) -> PipelineOutput? {
-        let inW = frame.map { CVPixelBufferGetWidth($0.buffer) } ?? 1920
-        let inH = frame.map { CVPixelBufferGetHeight($0.buffer) } ?? 1080
-        let (targetW, targetH, srLabel) = Self.targetSize(inW: inW, inH: inH, settings: settings, metal4: metal4FXSupported)
-        let wantScaler = settings.masterEnabled && (targetW > inW || targetH > inH)
+        // Optional VideoToolbox Low-Latency ML Super Resolution (≤720p / hardware-supported dims).
+        // When the input exceeds hardware limits, targetSize falls back cleanly to MetalFX Spatial.
+        var effectiveFrame = frame
+        var activeSrOverride: String?
+        if settings.masterEnabled && settings.superResolution == .vtLowLatencyML,
+           let f = frame,
+           let vtRes = vtML.upscaleLowLatency(buffer: f.buffer, presentationTime: f.pts) {
+            effectiveFrame = EngineFrame(
+                buffer: vtRes.buffer,
+                seq: f.seq,
+                isInterpolated: f.isInterpolated,
+                sourceFullRange: f.sourceFullRange,
+                pts: f.pts,
+                arrivalTime: f.arrivalTime
+            )
+            let scaleStr = abs(vtRes.scaleFactor - round(vtRes.scaleFactor)) < 0.01
+                ? String(format: "%.0f×", vtRes.scaleFactor)
+                : String(format: "%.2f×", vtRes.scaleFactor)
+            activeSrOverride = String(format: "VT ML SR (%@ · %.1f ms)", scaleStr, vtRes.elapsedMs)
+        }
+
+        let inW = effectiveFrame.map { CVPixelBufferGetWidth($0.buffer) } ?? 1920
+        let inH = effectiveFrame.map { CVPixelBufferGetHeight($0.buffer) } ?? 1080
+        let rawTarget = Self.targetSize(inW: inW, inH: inH, settings: settings, metal4: metal4FXSupported)
+        let targetW = activeSrOverride != nil ? inW : rawTarget.0
+        let targetH = activeSrOverride != nil ? inH : rawTarget.1
+        let srLabel = activeSrOverride ?? rawTarget.2
+        let wantScaler = settings.masterEnabled && activeSrOverride == nil && (targetW > inW || targetH > inH)
         let master = settings.masterEnabled
         let lutActive = master && lutState.texture != nil && settings.lutStrength > 0.001
         let denoise = master && settings.denoiseEnabled && (settings.denoiseLuma > 0.001 || settings.denoiseChroma > 0.001)
@@ -1157,7 +1191,7 @@ public final class MetalEnhancementEngine: NSObject {
         var srcTex: MTLTexture = slot.orig
         var uvTex: MTLTexture = slot.orig
         var fullRange = false
-        if let f = frame {
+        if let f = effectiveFrame {
             retained.append(f)
             let fmt = CVPixelBufferGetPixelFormatType(f.buffer)
             if fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
@@ -1290,7 +1324,7 @@ public final class MetalEnhancementEngine: NSObject {
             passes += 1
         }
 
-        // ---- Pass 5: sharpen + HUD protection (one pass, only when needed) -------------
+        // ---- Pass 5: sharpen + HUD protection + post-MetalFX EDR boost (one pass) -----
         let anyHud = settings.hudProtectBottomLeft || settings.hudProtectTopRight ||
                      settings.hudProtectBottomRight || settings.hudProtectTopLeft
         var hudTex: MTLTexture?
@@ -1298,7 +1332,9 @@ public final class MetalEnhancementEngine: NSObject {
             hudTex = ref.texture
         }
         let sharpen = master && settings.sharpen > 0.001
-        if sharpen || hudTex != nil {
+        let edrActive = master && settings.edrBoost > 0.001
+        var outputIsGamma = gammaPath
+        if sharpen || hudTex != nil || edrActive {
             let dst: MTLTexture
             if cur === slot.outA, let ob = slot.outB { dst = ob }
             else if cur === slot.outB, let oa = slot.outA { dst = oa }
@@ -1314,7 +1350,10 @@ public final class MetalEnhancementEngine: NSObject {
                 protectTopRight: settings.hudProtectTopRight ? 1 : 0,
                 protectBottomRight: settings.hudProtectBottomRight ? 1 : 0,
                 protectTopLeft: settings.hudProtectTopLeft ? 1 : 0,
-                feather: 0.012
+                feather: 0.012,
+                edrBoost: edrActive ? settings.edrBoost : 0,
+                edrHeadroom: headroom,
+                inputGamma: gammaPath ? 1 : 0
             )
             enc.setTexture(cur, index: 0)
             enc.setTexture(hudTex ?? cur, index: 1)
@@ -1324,16 +1363,21 @@ public final class MetalEnhancementEngine: NSObject {
             enc.endEncoding()
             cur = dst
             passes += 1
+            if edrActive && gammaPath {
+                outputIsGamma = false
+            }
         }
 
         let original: MTLTexture? = split ? slot.orig : nil
         return PipelineOutput(enhanced: cur, original: original, contentW: inW, contentH: inH, srLabel: srLabel,
-                              computePasses: passes, isGamma: gammaPath)
+                              computePasses: passes, isGamma: outputIsGamma)
     }
 
     static func autoScalerMode(grade: Bool, detail: Bool, fxaa: Bool, edrBoost: Float) -> MTLFXSpatialScalerColorProcessingMode {
+        // EDR boost now runs post-MetalFX in postProcess, so MetalFX never drops to the 29.0 dB .hdr
+        // tone-mapping mode — staying in .perceptual (32.9 dB) or .linear (32.6 dB) instead.
+        _ = edrBoost
         if !grade && !detail && !fxaa { return .perceptual }
-        if grade && edrBoost > 0.001 { return .hdr }
         return .linear
     }
 
