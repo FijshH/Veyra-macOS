@@ -529,6 +529,21 @@ final class VeyraCoreTests: XCTestCase {
         XCTAssertEqual(MetalEnhancementEngine.selectResampleMode(scaleRatioX: 0.5, scaleRatioY: 0.5, panoWarp: 0), 2)
         XCTAssertEqual(MetalEnhancementEngine.selectResampleMode(scaleRatioX: 1.0, scaleRatioY: 1.0, panoWarp: 0.1), 1)
     }
+
+    func testAutoScalerModeAvoidsHDRToneMapRegression() {
+        // EDR boost is applied post-MetalFX in postProcess, so MetalFX never drops to .hdr (29.0 dB).
+        XCTAssertEqual(MetalEnhancementEngine.autoScalerMode(grade: false, detail: false, fxaa: false, edrBoost: 0.0), .perceptual)
+        XCTAssertEqual(MetalEnhancementEngine.autoScalerMode(grade: false, detail: false, fxaa: false, edrBoost: 0.65), .perceptual)
+        XCTAssertEqual(MetalEnhancementEngine.autoScalerMode(grade: true, detail: false, fxaa: false, edrBoost: 0.65), .linear)
+        XCTAssertEqual(MetalEnhancementEngine.autoScalerMode(grade: false, detail: true, fxaa: true, edrBoost: 0.40), .linear)
+
+        // targetSize accurately reports MetalFX Spatial (Metal 3 API) regardless of metal4 flag.
+        let s = EnhancementSettings.pureUpscaler
+        XCTAssertEqual(MetalEnhancementEngine.targetSize(inW: 1920, inH: 1080, settings: s, metal4: true).2, "MetalFX Spatial (1440p)")
+        var gradeWithEdr = EnhancementSettings.pureUpscaler
+        gradeWithEdr.edrBoost = 0.65
+        XCTAssertTrue(MetalEnhancementEngine.gradeIsNeutral(gradeWithEdr, lutActive: false), "edrBoost alone must not trigger frontEnd grading")
+    }
 }
 
 // MARK: - GPU pipeline tests (Apple Silicon)
@@ -913,5 +928,46 @@ final class VeyraGPUTests: XCTestCase {
         }
         XCTAssertEqual(bad, 0, "Lanczos-2 AA downscale must not emit NaN/negative pixels")
         XCTAssertEqual(sum / Double(1280 * 720), 0.5, accuracy: 0.05, "checkerboard mean preserved")
+    }
+
+    func testPostMetalFXEdrBoostExpandsHighlightsWithoutHDRMode() throws {
+        let engine = try XCTUnwrap(MetalEnhancementEngine(device: device))
+        // Bright peak-white 1080p NV12 frame (Y = 235 limited-range white -> linear ~1.0).
+        let white = makeNV12 { _, _ in 235 }
+        var s = EnhancementSettings.pureUpscaler
+        s.edrBoost = 0.8
+        let r = try XCTUnwrap(engine.debugRenderOffscreen(buffer: white, settings: s, headroom: 2.0))
+        XCTAssertFalse(r.gamma, "postProcess must decode perceptual output to linear when edrBoost is active")
+        XCTAssertEqual(r.passes, 3, "pure + edrBoost = frontEnd + MetalFX(.perceptual) + postProcess")
+        let st = stats(r)
+        XCTAssertEqual(st.bad, 0)
+        XCTAssertGreaterThan(st.mean.x, 1.3, "highlights must expand above 1.0 when headroom = 2.0")
+
+        // Verify full Cinema HDR preset also renders cleanly with zero NaN/negative pixels.
+        let ch = try XCTUnwrap(engine.debugRenderOffscreen(buffer: white, settings: .cinemaHDR, headroom: 2.0))
+        XCTAssertEqual(stats(ch).bad, 0)
+        XCTAssertGreaterThan(stats(ch).mean.x, 1.2)
+    }
+
+    func testVideoToolboxLowLatencySR720p() throws {
+        let engine = try XCTUnwrap(MetalEnhancementEngine(device: device))
+        guard VideoToolboxMLProcessor.isLowLatencySRSupported else {
+            throw XCTSkip("VTLowLatencySuperResolutionScaler unsupported on this Mac")
+        }
+        guard let scale = VideoToolboxMLProcessor.supportedSRScaleFactor(width: 1280, height: 720) else {
+            throw XCTSkip("720p not supported by VT ML SR on this Mac")
+        }
+        let frame720 = movingFrame(2, width: 1280, height: 720)
+        var s = EnhancementSettings.pureUpscaler
+        s.superResolution = .vtLowLatencyML
+        let t0 = CACurrentMediaTime()
+        let r = try XCTUnwrap(engine.debugRenderOffscreen(buffer: frame720, settings: s))
+        let totalMs = (CACurrentMediaTime() - t0) * 1000.0
+        let expectedW = Int((1280.0 * Double(scale)).rounded())
+        let expectedH = Int((720.0 * Double(scale)).rounded())
+        print(String(format: "[Veyra VT ML SR] 1280×720 -> %d×%d (%.1f×), first-call+render %.1f ms", r.width, r.height, scale, totalMs))
+        XCTAssertEqual(r.width, expectedW)
+        XCTAssertEqual(r.height, expectedH)
+        XCTAssertEqual(stats(r).bad, 0)
     }
 }

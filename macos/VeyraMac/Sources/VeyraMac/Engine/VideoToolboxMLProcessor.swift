@@ -42,6 +42,22 @@ public final class VideoToolboxMLProcessor: @unchecked Sendable {
     private var failedConfig: (Int, Int, OSType)?
     private var failedAt: CFAbsoluteTime = 0
 
+    // Low-latency ML Super Resolution (VTLowLatencySuperResolutionScaler, macOS 26/27+)
+    private let srQueue = DispatchQueue(label: "com.veyra.vt.sr", qos: .userInteractive)
+    private var srProcessor: AnyObject?
+    private var srConfigKey: (Int, Int, OSType, Int)?
+    private var srDstPool: CVPixelBufferPool?
+    private var srFailedKey: (Int, Int, OSType)?
+    private var srFailedAt: CFAbsoluteTime = 0
+    private var _lastSrError: String?
+    public var lastSrError: String? { statusLock.lock(); defer { statusLock.unlock() }; return _lastSrError }
+
+    private func setSrError(_ err: String?) {
+        statusLock.lock()
+        _lastSrError = err
+        statusLock.unlock()
+    }
+
     public static var isFrameInterpolationSupported: Bool {
         if #available(macOS 26.0, *) {
             return VTLowLatencyFrameInterpolationConfiguration.isSupported
@@ -244,6 +260,139 @@ public final class VideoToolboxMLProcessor: @unchecked Sendable {
             isShutDown = true
             endSessionLocked()
         }
+        srQueue.sync {
+            endSrSessionLocked()
+        }
+    }
+
+    // MARK: - Low-Latency ML Super Resolution (VTLowLatencySuperResolutionScaler)
+
+    /// Returns the best supported integer/float scale factor for `width × height` (prefers 2.0×),
+    /// or `nil` if the system or input dimensions are unsupported.
+    public static func supportedSRScaleFactor(width: Int, height: Int) -> Float? {
+        guard #available(macOS 26.0, *),
+              VTLowLatencySuperResolutionScalerConfiguration.isSupported else {
+            return nil
+        }
+        let factors = VTLowLatencySuperResolutionScalerConfiguration.supportedScaleFactors(
+            frameWidth: width,
+            frameHeight: height
+        )
+        guard !factors.isEmpty else { return nil }
+        if let twoX = factors.first(where: { abs($0 - 2.0) < 0.01 }) {
+            return twoX
+        }
+        return factors.max()
+    }
+
+    /// Synchronously runs Apple's low-latency ML super-resolution scaler on a biplanar 420 IOSurface
+    /// buffer (e.g. 720p -> 1440p). Returns the upscaled CVPixelBuffer, scale factor, and process ms.
+    public func upscaleLowLatency(
+        buffer: CVPixelBuffer,
+        presentationTime: CMTime = .zero
+    ) -> (buffer: CVPixelBuffer, scaleFactor: Float, elapsedMs: Double)? {
+        guard prepareInputBuffer(buffer) != nil else { return nil }
+        let w = CVPixelBufferGetWidth(buffer)
+        let h = CVPixelBufferGetHeight(buffer)
+        let fmt = CVPixelBufferGetPixelFormatType(buffer)
+        let inputRef = UncheckedSendablePixelBuffer(buffer)
+
+        return srQueue.sync { () -> (CVPixelBuffer, Float, Double)? in
+            guard !isShutDown else { return nil }
+            guard #available(macOS 26.0, *) else {
+                setSrError("Requires macOS 26.0+")
+                return nil
+            }
+            guard let scale = Self.supportedSRScaleFactor(width: w, height: h) else {
+                let maxDim: Int
+                if #available(macOS 27.0, *) {
+                    maxDim = VTLowLatencySuperResolutionScalerConfiguration.maximumDimension(forSpatialScaleFactor: 2.0)
+                        ?? VTLowLatencySuperResolutionScalerConfiguration.maximumDimensions.map { Int($0.width) } ?? 1280
+                } else {
+                    maxDim = VTLowLatencySuperResolutionScalerConfiguration.maximumDimensions.map { Int($0.width) } ?? 1280
+                }
+                setSrError("Input \(w)×\(h) exceeds VT ML SR limit (\(maxDim)px)")
+                return nil
+            }
+            if let f = srFailedKey, f == (w, h, fmt), CFAbsoluteTimeGetCurrent() - srFailedAt < 5.0 {
+                return nil
+            }
+            let scaleQ = Int((scale * 100.0).rounded())
+            if srProcessor == nil || srConfigKey == nil || srConfigKey! != (w, h, fmt, scaleQ) {
+                endSrSessionLocked()
+                let cfg = VTLowLatencySuperResolutionScalerConfiguration(
+                    frameWidth: w,
+                    frameHeight: h,
+                    scaleFactor: scale
+                )
+                let proc = VTFrameProcessor()
+                do {
+                    try proc.startSession(configuration: cfg)
+                    let outW = Int((Double(w) * Double(scale)).rounded())
+                    let outH = Int((Double(h) * Double(scale)).rounded())
+                    guard let pool = makePool(
+                        width: outW,
+                        height: outH,
+                        format: fmt,
+                        baseAttrs: cfg.destinationPixelBufferAttributes
+                    ) else {
+                        proc.endSession()
+                        srFailedKey = (w, h, fmt)
+                        srFailedAt = CFAbsoluteTimeGetCurrent()
+                        setSrError("VT ML SR destination pool creation failed")
+                        return nil
+                    }
+                    srProcessor = proc
+                    srDstPool = pool
+                    srConfigKey = (w, h, fmt, scaleQ)
+                    srFailedKey = nil
+                    setSrError(nil)
+                } catch {
+                    srFailedKey = (w, h, fmt)
+                    srFailedAt = CFAbsoluteTimeGetCurrent()
+                    setSrError(error.localizedDescription)
+                    return nil
+                }
+            }
+
+            guard let proc = srProcessor as? VTFrameProcessor,
+                  let pool = srDstPool else { return nil }
+            var outOpt: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &outOpt) == kCVReturnSuccess,
+                  let dst = outOpt else {
+                return nil
+            }
+            guard let fSrc = VTFrameProcessorFrame(buffer: inputRef.buffer, presentationTimeStamp: presentationTime),
+                  let fDst = VTFrameProcessorFrame(buffer: dst, presentationTimeStamp: presentationTime) else {
+                return nil
+            }
+            let params = VTLowLatencySuperResolutionScalerParameters(sourceFrame: fSrc, destinationFrame: fDst)
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let sema = DispatchSemaphore(value: 0)
+            var outErr: Error?
+            proc.process(parameters: params) { _, err in
+                outErr = err
+                sema.signal()
+            }
+            sema.wait()
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            if let err = outErr {
+                setSrError(err.localizedDescription)
+                return nil
+            }
+            CVBufferPropagateAttachments(inputRef.buffer, dst)
+            setSrError(nil)
+            return (dst, scale, elapsedMs)
+        }
+    }
+
+    private func endSrSessionLocked() {
+        if #available(macOS 26.0, *), let proc = srProcessor as? VTFrameProcessor {
+            proc.endSession()
+        }
+        srProcessor = nil
+        srDstPool = nil
+        srConfigKey = nil
     }
 
     private func endSessionLocked() {

@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-VEYRA_VERSION="${VEYRA_VERSION:-2.2.7}"
+VEYRA_VERSION="${VEYRA_VERSION:-2.2.8}"
 APP_BUNDLE="$DIST_DIR/Veyra.app"
 DMG_NAME="Veyra-${VEYRA_VERSION}-macOS-arm64.dmg"
 DMG_PATH="$DIST_DIR/$DMG_NAME"

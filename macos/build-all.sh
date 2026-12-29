@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_PKG="$ROOT_DIR/macos/VeyraMac"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/Veyra.app"
-VEYRA_VERSION="${VEYRA_VERSION:-2.2.7}"
+VEYRA_VERSION="${VEYRA_VERSION:-2.2.8}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 
 echo "==> 0. Checking Xcode & Swift toolchain..."

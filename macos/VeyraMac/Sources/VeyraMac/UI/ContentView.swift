@@ -569,7 +569,7 @@ public struct ContentView: View {
         VStack(alignment: .leading, spacing: 12) {
             sectionHeader("Apple Silicon Runtime")
             LabeledContent("GPU", value: vm.telemetry.deviceName.isEmpty ? "Apple Silicon" : vm.telemetry.deviceName)
-            LabeledContent("Metal 4 FX", value: vm.telemetry.metal4Supported ? "Supported ✅" : "Fallback Metal 3")
+            LabeledContent("Metal 4 FX", value: vm.telemetry.metal4Supported ? "Hardware Ready (Metal 3 API)" : "Metal 3")
             LabeledContent("MetalFX Spatial", value: vm.telemetry.metalFXSupported ? "Supported ✅" : "Unavailable")
             LabeledContent("VT ML Frame Gen", value: vm.telemetry.vtFrameGenSupported ? "Supported ✅" : "Unavailable")
             LabeledContent("Display EDR Headroom", value: String(format: "%.2f×", vm.telemetry.edrHeadroom))
