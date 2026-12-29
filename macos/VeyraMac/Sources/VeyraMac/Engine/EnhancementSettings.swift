@@ -41,6 +41,13 @@ public enum FrameGenMode: String, CaseIterable, Codable, Identifiable {
     public var id: String { rawValue }
 }
 
+public enum FrameGenFallbackMode: String, CaseIterable, Codable, Identifiable {
+    case passthrough = "Bypass FG & Dedup (60fps Passthrough)"
+    case hold30 = "Hold 30fps Evenly (No ML, Zero Judder)"
+
+    public var id: String { rawValue }
+}
+
 public enum AspectMode: String, CaseIterable, Codable, Identifiable {
     case fit = "Fit (16:9 Native)"
     case panoramic = "Panoramic 16:10 (1:1 Center · Zero Crop)"
@@ -84,7 +91,7 @@ public enum CaptureColorSpace: Int, CaseIterable, Codable, Identifiable {
 
 public struct EnhancementSettings: Codable, Equatable {
     /// Bump when defaults change in a way existing users must receive (see `migrated()`).
-    public static let currentSchemaVersion = 3
+    public static let currentSchemaVersion = 4
     public var schemaVersion: Int = EnhancementSettings.currentSchemaVersion
 
     // Master bypass
@@ -111,6 +118,10 @@ public struct EnhancementSettings: Codable, Equatable {
 
     // Frame Generation (VideoToolbox Low-Latency ML)
     public var frameGen: FrameGenMode = .off
+    /// Automatically bypass BOTH FG and 60->30 dedup if end-to-end ML latency exceeds the display
+    /// refresh period (prevents 33/16.7 ms judder on hardware like base M6 at 60 Hz — issue #3).
+    public var autoBypassSlowFrameGen: Bool = true
+    public var frameGenFallback: FrameGenFallbackMode = .passthrough
     public var hudProtectBottomLeft: Bool = true   // GTA 6 minimap
     public var hudProtectTopRight: Bool = true     // GTA 6 wanted stars / ammo
     public var hudProtectBottomRight: Bool = false
@@ -147,15 +158,29 @@ public struct EnhancementSettings: Codable, Equatable {
     /// Screen fill / aspect mode for 16:10 MacBook Retina displays.
     public var aspectMode: AspectMode = .fit
 
+    // Persisted capture device & format preferences (issue #2)
+    public var preferredCaptureDeviceID: String = ""
+    public var preferredCaptureDeviceName: String = ""
+    public var preferredCaptureFormatID: String = ""
+    public var preferredCaptureWidth: Int32 = 0
+    public var preferredCaptureHeight: Int32 = 0
+    public var preferredCaptureFPS: Double = 0
+    public var preferredAudioDeviceID: String = ""
+    public var preferredAudioDeviceName: String = ""
+
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, masterEnabled, splitCompare, splitPosition, colorSpace, fullRange, deduplicate60To30
         case denoiseEnabled, denoiseLuma, denoiseChroma, fxaaQuality, superResolution, sharpen, frameGen
+        case autoBypassSlowFrameGen, frameGenFallback
         case hudProtectBottomLeft, hudProtectTopRight, hudProtectBottomRight, hudProtectTopLeft
         case exposure, contrast, saturation, vibrance, temperature, tint, shadows, highlights
         case textureDetail, clarity, dehaze, edrBoost, lutPath, lutStrength
         case audioMonitoringEnabled, audioVolume, showTelemetryHUD, displaySync, hideFloatingBarInCinema, aspectMode
+        case preferredCaptureDeviceID, preferredCaptureDeviceName, preferredCaptureFormatID
+        case preferredCaptureWidth, preferredCaptureHeight, preferredCaptureFPS
+        case preferredAudioDeviceID, preferredAudioDeviceName
     }
 
     /// Tolerant decoding: a missing/unknown key keeps its default instead of discarding the whole file.
@@ -177,6 +202,8 @@ public struct EnhancementSettings: Codable, Equatable {
         superResolution = v(.superResolution, d.superResolution)
         sharpen = v(.sharpen, d.sharpen)
         frameGen = v(.frameGen, d.frameGen)
+        autoBypassSlowFrameGen = v(.autoBypassSlowFrameGen, d.autoBypassSlowFrameGen)
+        frameGenFallback = v(.frameGenFallback, d.frameGenFallback)
         hudProtectBottomLeft = v(.hudProtectBottomLeft, d.hudProtectBottomLeft)
         hudProtectTopRight = v(.hudProtectTopRight, d.hudProtectTopRight)
         hudProtectBottomRight = v(.hudProtectBottomRight, d.hudProtectBottomRight)
@@ -201,6 +228,14 @@ public struct EnhancementSettings: Codable, Equatable {
         displaySync = v(.displaySync, d.displaySync)
         hideFloatingBarInCinema = v(.hideFloatingBarInCinema, d.hideFloatingBarInCinema)
         aspectMode = v(.aspectMode, d.aspectMode)
+        preferredCaptureDeviceID = v(.preferredCaptureDeviceID, d.preferredCaptureDeviceID)
+        preferredCaptureDeviceName = v(.preferredCaptureDeviceName, d.preferredCaptureDeviceName)
+        preferredCaptureFormatID = v(.preferredCaptureFormatID, d.preferredCaptureFormatID)
+        preferredCaptureWidth = v(.preferredCaptureWidth, d.preferredCaptureWidth)
+        preferredCaptureHeight = v(.preferredCaptureHeight, d.preferredCaptureHeight)
+        preferredCaptureFPS = v(.preferredCaptureFPS, d.preferredCaptureFPS)
+        preferredAudioDeviceID = v(.preferredAudioDeviceID, d.preferredAudioDeviceID)
+        preferredAudioDeviceName = v(.preferredAudioDeviceName, d.preferredAudioDeviceName)
     }
 
     /// Upgrades settings saved by older builds. Schema < 3 (v2.2.1 macOS preview) defaulted to a heavy
@@ -242,6 +277,13 @@ public struct EnhancementSettings: Codable, Equatable {
         s.edrBoost = c(s.edrBoost, 0, 1, 0)
         s.lutStrength = c(s.lutStrength, 0, 1, 1)
         s.audioVolume = c(s.audioVolume, 0, 1, 0.85)
+        if !s.preferredCaptureFPS.isFinite || s.preferredCaptureFPS < 0 || s.preferredCaptureFPS > 240 {
+            s.preferredCaptureFPS = 0
+        }
+        if s.preferredCaptureWidth < 0 || s.preferredCaptureHeight < 0 {
+            s.preferredCaptureWidth = 0
+            s.preferredCaptureHeight = 0
+        }
         return s
     }
 
@@ -328,11 +370,24 @@ public struct PipelineTelemetry: Equatable {
     public var presentedFPS: Double = 0
     public var totalGpuMs: Double = 0
     public var gpuPasses: Int = 0
+    /// Smoothed end-to-end ML FG latency (submit -> completion callback) in ms.
     public var fgMs: Double = 0
+    /// Smoothed internal VideoToolbox `process()` duration in ms.
+    public var fgProcessMs: Double = 0
+    /// True when the latency gate automatically bypassed ML FG (and dedup in passthrough mode).
+    public var fgBypassed: Bool = false
     /// Median Veyra arrival -> on-glass (CAMetalDrawable presentedTime) latency.
     public var latencyMs: Double = 0
     /// Median capture timestamp (sample-buffer PTS, host clock) -> on-glass latency.
     public var captureToGlassMs: Double = 0
+    /// True display-scanout FPS measured from CAMetalDrawable.presentedTime (upstream v2.2.4).
+    public var scanoutFPS: Double = 0
+    /// True display-scanout 1% Low FPS (inverse of worst 1% present intervals).
+    public var scanoutOnePercentLowFPS: Double = 0
+    /// p99 scanout present interval in ms.
+    public var presentP99Ms: Double = 0
+    /// Measured display refresh rate in Hz.
+    public var displayRefreshHz: Double = 60.0
     public var pacerDrops: UInt64 = 0
     public var srBackend: String = "Off"
     public var fgStatus: String = "Off"

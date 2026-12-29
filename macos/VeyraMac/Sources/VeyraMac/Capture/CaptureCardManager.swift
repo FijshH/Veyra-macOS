@@ -18,6 +18,31 @@ public struct CaptureFormatPreset: Identifiable, Hashable {
     public let height: Int32
     public let maxFPS: Double
     public var label: String { "\(width)×\(height) @ \(Int(round(maxFPS)))fps" }
+
+    /// Finds the best matching format preset for a saved preference (exact ID first, then exact
+    /// dimensions + closest FPS, then closest resolution). Returns nil only if `formats` is empty.
+    public static func matchSaved(
+        in formats: [CaptureFormatPreset],
+        formatID: String,
+        width: Int32,
+        height: Int32,
+        fps: Double
+    ) -> CaptureFormatPreset? {
+        guard !formats.isEmpty else { return nil }
+        if !formatID.isEmpty, let exact = formats.first(where: { $0.id == formatID }) {
+            return exact
+        }
+        if width > 0 && height > 0 {
+            let sameRes = formats.filter { $0.width == width && $0.height == height }
+            if !sameRes.isEmpty {
+                if fps > 0 {
+                    return sameRes.min { abs($0.maxFPS - fps) < abs($1.maxFPS - fps) }
+                }
+                return sameRes.max { $0.maxFPS < $1.maxFPS }
+            }
+        }
+        return nil
+    }
 }
 
 public final class CaptureCardManager: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -25,6 +50,17 @@ public final class CaptureCardManager: NSObject, AVCaptureVideoDataOutputSampleB
     private let videoQueue = DispatchQueue(label: "com.veyra.capture.video", qos: .userInteractive)
     private var currentInput: AVCaptureDeviceInput?
     private var videoOutput: AVCaptureVideoDataOutput?
+
+    // Saved capture request for automatic reconnect / runtime-error recovery (upstream v2.2.2/v2.2.7)
+    private struct CaptureRequest {
+        var deviceID: String
+        var width: Int32
+        var height: Int32
+        var fps: Double
+    }
+    private var activeRequest: CaptureRequest?
+    private var disconnectRequested = false
+    private var notificationObservers: [NSObjectProtocol] = []
 
     // Local Video File playback
     private var player: AVPlayer?
@@ -35,11 +71,61 @@ public final class CaptureCardManager: NSObject, AVCaptureVideoDataOutputSampleB
     public var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
     public var onStatusChange: ((String) -> Void)?
     public var onFormatChange: ((String) -> Void)?
+    public var onDeviceEvent: ((String) -> Void)?
     public private(set) var activeFormatSummary = "—"
     private var droppedFrames: UInt64 = 0
 
     public override init() {
         super.init()
+        registerDeviceObservers()
+    }
+
+    deinit {
+        for obs in notificationObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        notificationObservers.removeAll()
+    }
+
+    private func registerDeviceObservers() {
+        let nc = NotificationCenter.default
+        let disconnected = nc.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: nil) { [weak self] note in
+            guard let self, let dev = note.object as? AVCaptureDevice else { return }
+            self.videoQueue.async { [weak self] in
+                guard let self, let req = self.activeRequest, req.deviceID == dev.uniqueID else { return }
+                NSLog("[Veyra] Capture device disconnected: %@", dev.localizedName)
+                DispatchQueue.main.async {
+                    self.onFormatChange?("Disconnected")
+                    self.onStatusChange?("Capture card disconnected: \(dev.localizedName)")
+                    self.onDeviceEvent?("Capture card disconnected — waiting to reconnect…")
+                }
+            }
+        }
+        let connected = nc.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: nil) { [weak self] note in
+            guard let self, let dev = note.object as? AVCaptureDevice else { return }
+            self.videoQueue.async { [weak self] in
+                guard let self, !self.disconnectRequested, let req = self.activeRequest, req.deviceID == dev.uniqueID else { return }
+                NSLog("[Veyra] Capture device reconnected: %@ — restoring %dx%d @ %.0f fps", dev.localizedName, req.width, req.height, req.fps)
+                self.startCaptureLocked(deviceID: req.deviceID, width: req.width, height: req.height, fps: req.fps)
+                DispatchQueue.main.async {
+                    self.onDeviceEvent?("Reconnected \(dev.localizedName) (\(req.width)×\(req.height) @ \(Int(round(req.fps)))fps)")
+                }
+            }
+        }
+        let runtimeError = nc.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { [weak self] note in
+            guard let self else { return }
+            let err = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            let desc = err?.localizedDescription ?? "Unknown capture runtime error"
+            NSLog("[Veyra] Capture session runtime error: %@", desc)
+            self.videoQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, !self.disconnectRequested, let req = self.activeRequest else { return }
+                self.startCaptureLocked(deviceID: req.deviceID, width: req.width, height: req.height, fps: req.fps)
+            }
+            DispatchQueue.main.async {
+                self.onStatusChange?("Capture error — recovering: \(desc)")
+            }
+        }
+        notificationObservers = [disconnected, connected, runtimeError]
     }
 
     public func discoverVideoDevices() -> [CaptureDeviceInfo] {
@@ -92,7 +178,10 @@ public final class CaptureCardManager: NSObject, AVCaptureVideoDataOutputSampleB
     public func startCapture(deviceID: String, preferredWidth: Int32 = 1920, preferredHeight: Int32 = 1080, preferredFPS: Double = 60) {
         stopFilePlayback()
         videoQueue.async { [weak self] in
-            self?.startCaptureLocked(deviceID: deviceID, width: preferredWidth, height: preferredHeight, fps: preferredFPS)
+            guard let self else { return }
+            self.disconnectRequested = false
+            self.activeRequest = CaptureRequest(deviceID: deviceID, width: preferredWidth, height: preferredHeight, fps: preferredFPS)
+            self.startCaptureLocked(deviceID: deviceID, width: preferredWidth, height: preferredHeight, fps: preferredFPS)
         }
     }
 
@@ -225,6 +314,7 @@ public final class CaptureCardManager: NSObject, AVCaptureVideoDataOutputSampleB
     public func stopCapture() {
         videoQueue.async { [weak self] in
             guard let self = self else { return }
+            self.disconnectRequested = true
             if self.session.isRunning {
                 self.session.stopRunning()
             }

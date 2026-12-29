@@ -5,6 +5,29 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_PKG="$ROOT_DIR/macos/VeyraMac"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/Veyra.app"
+VEYRA_VERSION="${VEYRA_VERSION:-2.2.7}"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+
+echo "==> 0. Checking Xcode & Swift toolchain..."
+DEV_DIR="$(xcode-select -p 2>/dev/null || true)"
+if [[ "$DEV_DIR" != *".app/Contents/Developer"* ]]; then
+  echo "ERROR: Full Xcode is required to compile SwiftUI macros (SwiftUIMacros.StateMacro)." >&2
+  echo "       Currently selected: ${DEV_DIR:-none}" >&2
+  echo "       Install Xcode from the App Store, then run:" >&2
+  echo "         sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer" >&2
+  echo "         sudo xcodebuild -runFirstLaunch" >&2
+  exit 1
+fi
+SWIFT_VER="$(swift --version 2>/dev/null | sed -nE 's/.*Swift version ([0-9]+\.[0-9]+).*/\1/p' | head -n1)"
+if [ -n "$SWIFT_VER" ]; then
+  SWIFT_MAJOR="${SWIFT_VER%%.*}"
+  SWIFT_MINOR="${SWIFT_VER#*.}"
+  if [ "$SWIFT_MAJOR" -lt 6 ] || { [ "$SWIFT_MAJOR" -eq 6 ] && [ "$SWIFT_MINOR" -lt 2 ]; }; then
+    echo "ERROR: Swift 6.2 or later is required (found Swift $SWIFT_VER). Update Xcode and macOS." >&2
+    exit 1
+  fi
+fi
+echo "    Using Swift ${SWIFT_VER:-unknown} ($DEV_DIR)"
 
 echo "==> 1. Running Swift unit & Metal GPU tests..."
 (cd "$APP_PKG" && swift test)
@@ -93,7 +116,7 @@ PY
   rm -rf "$ICONSET_DIR"
 fi
 
-cat << 'EOF' > "$APP_BUNDLE/Contents/Info.plist"
+cat << EOF > "$APP_BUNDLE/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -115,9 +138,9 @@ cat << 'EOF' > "$APP_BUNDLE/Contents/Info.plist"
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.2.1</string>
+	<string>${VEYRA_VERSION}</string>
 	<key>CFBundleVersion</key>
-	<string>2.2.1</string>
+	<string>${VEYRA_VERSION}</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -132,8 +155,13 @@ cat << 'EOF' > "$APP_BUNDLE/Contents/Info.plist"
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP_BUNDLE"
-echo "✅ Built native macOS app: $APP_BUNDLE"
+if [ "$CODESIGN_IDENTITY" = "-" ]; then
+  codesign --force --deep --sign - "$APP_BUNDLE"
+else
+  echo "    Signing with identity: $CODESIGN_IDENTITY"
+  codesign --force --deep --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$APP_BUNDLE"
+fi
+echo "✅ Built native macOS app: $APP_BUNDLE (v${VEYRA_VERSION})"
 
 if [ -d "/Applications/OBS.app" ]; then
   echo "==> 5. Building & installing OBS Studio 33.x macOS plugin..."

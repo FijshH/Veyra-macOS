@@ -10,7 +10,7 @@ public struct ContentView: View {
         case picture = "Picture"
         case frameGen = "Frame Gen"
         case color = "Colour"
-        case hardware = "M5 / OBS"
+        case hardware = "Hardware"
         var id: String { rawValue }
     }
 
@@ -213,14 +213,17 @@ public struct ContentView: View {
             if vm.settings.deduplicate60To30 {
                 metric("CONTENT", String(format: "%.0f fps", vm.telemetry.uniqueContentFPS))
             }
-            metric("DISP", String(format: "%.0f fps", vm.telemetry.presentedFPS))
+            metric("DISP", String(format: "%.0f fps", vm.telemetry.scanoutFPS > 0 ? vm.telemetry.scanoutFPS : vm.telemetry.presentedFPS))
+            if vm.telemetry.scanoutOnePercentLowFPS > 0 {
+                metric("1% LOW", String(format: "%.0f", vm.telemetry.scanoutOnePercentLowFPS))
+            }
             metric("GPU", String(format: "%.2f ms · %d", vm.telemetry.totalGpuMs, vm.telemetry.gpuPasses))
             metric("LAT→GLASS", vm.telemetry.latencyMs > 0 ? String(format: "%.1f ms", vm.telemetry.latencyMs) : "—")
             if vm.telemetry.captureToGlassMs > 0 {
                 metric("CAP→GLASS", String(format: "%.1f ms", vm.telemetry.captureToGlassMs))
             }
             metric("SR", vm.telemetry.srBackend)
-            metric("FG", vm.telemetry.fgStatus)
+            metric("FG", vm.telemetry.fgStatus, color: vm.telemetry.fgBypassed ? .yellow : .white)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
@@ -229,14 +232,23 @@ public struct ContentView: View {
         .allowsHitTesting(false)
     }
 
-    private func metric(_ label: String, _ value: String) -> some View {
+    private func metric(_ label: String, _ value: String, color: Color = .white) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             Text(label)
                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.secondary)
             Text(value)
                 .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundStyle(.white)
+                .foregroundStyle(color)
+        }
+    }
+
+    private var srShortLabel: String {
+        switch vm.settings.superResolution {
+        case .off: return "SR Off"
+        case .metalFXSpatial1440p: return "SR 1440p"
+        case .metalFXSpatial4K: return "SR 4K"
+        case .vtLowLatencyML: return "SR ML"
         }
     }
 
@@ -245,6 +257,15 @@ public struct ContentView: View {
             Button(vm.settings.masterEnabled ? "Enhanced" : "Original") {
                 vm.settings.masterEnabled.toggle()
             }
+            Button(srShortLabel) {
+                vm.cycleSuperResolution()
+            }
+            .help("Cycle MetalFX Super Resolution (Off / 1440p / 4K)")
+            Button(vm.settings.frameGen == .off ? "FG Off" : (vm.telemetry.fgBypassed ? "FG Bypass" : "FG 2×")) {
+                vm.settings.frameGen = (vm.settings.frameGen == .off) ? .vtLowLatency2x : .off
+            }
+            .tint(vm.telemetry.fgBypassed ? .yellow : nil)
+            .help("Toggle Apple ML Frame Generation (⌘G)")
             Button(vm.settings.aspectMode.shortLabel) {
                 vm.cycleAspectMode()
             }
@@ -345,6 +366,9 @@ public struct ContentView: View {
                         Text(fmt.label).tag(fmt.id)
                     }
                 }
+                Text("Your selected capture device and format are saved automatically and restored on relaunch.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             Picker("Signal Color", selection: $vm.settings.colorSpace) {
@@ -448,9 +472,31 @@ public struct ContentView: View {
             }
             .pickerStyle(.menu)
 
-            Text("Uses macOS 26/27 VideoToolbox VTLowLatencyFrameInterpolation directly on 1080p NV12 capture frames (~10.8 ms on Apple M5). Pair with 'Xbox 60→30 Cadence Dedup' for 30fps GTA 6 on Series S.")
+            Text("Uses macOS 26/27 VideoToolbox VTLowLatencyFrameInterpolation directly on 1080p NV12 capture frames (~10 ms on Apple M5, ~12 ms on M3 Pro). Pair with 'Xbox 60→30 Cadence Dedup' for 30fps console games over 60Hz HDMI.")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+
+            Toggle("Auto-Bypass If ML Latency > Refresh", isOn: $vm.settings.autoBypassSlowFrameGen)
+            Text("Prevents 33/16.7 ms judder on hardware where ML interpolation exceeds one refresh period (e.g. ~18.3 ms at 60 Hz on base M6 Mac mini). Switches FG and dedup together so no real frames are dropped.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if vm.settings.autoBypassSlowFrameGen {
+                Picker("When Bypassed", selection: $vm.settings.frameGenFallback) {
+                    ForEach(FrameGenFallbackMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+
+            if vm.telemetry.fgBypassed {
+                Button("Retry ML Frame Gen") {
+                    vm.retryFrameGeneration()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.yellow)
+            }
 
             Divider()
             sectionHeader("HUD Protection (Anti-Ghosting)")
@@ -460,8 +506,13 @@ public struct ContentView: View {
             Toggle("Top-Left (Notifications / Tips)", isOn: $vm.settings.hudProtectTopLeft)
 
             Divider()
-            sectionHeader("Live Cadence Telemetry")
+            sectionHeader("Live Cadence & Scanout Telemetry")
             LabeledContent("Status", value: vm.telemetry.fgStatus)
+            LabeledContent("ML End-to-End", value: vm.telemetry.fgMs > 0 ? String(format: "%.1f ms", vm.telemetry.fgMs) : "—")
+            LabeledContent("VT Process", value: vm.telemetry.fgProcessMs > 0 ? String(format: "%.1f ms", vm.telemetry.fgProcessMs) : "—")
+            LabeledContent("Display Refresh", value: String(format: "%.0f Hz (%.1f ms)", vm.telemetry.displayRefreshHz, 1000.0 / max(vm.telemetry.displayRefreshHz, 1)))
+            LabeledContent("Scanout FPS / 1% Low", value: vm.telemetry.scanoutOnePercentLowFPS > 0 ? String(format: "%.0f / %.0f fps", vm.telemetry.scanoutFPS, vm.telemetry.scanoutOnePercentLowFPS) : String(format: "%.0f fps", vm.telemetry.scanoutFPS))
+            LabeledContent("Present P99", value: vm.telemetry.presentP99Ms > 0 ? String(format: "%.1f ms", vm.telemetry.presentP99Ms) : "—")
             LabeledContent("Duplicates Skipped", value: "\(vm.telemetry.duplicateFramesSkipped)")
             LabeledContent("Scene Cuts Guarded", value: "\(vm.telemetry.sceneCutsDetected)")
         }
@@ -531,7 +582,7 @@ public struct ContentView: View {
 
             Divider()
             sectionHeader("Metal HUD & GPTK Tips")
-            Text("Launch with MTL_HUD_ENABLED=1 to show Apple's native Metal Performance HUD overlay alongside Veyra.")
+            Text("Launch with MTL_HUD_ENABLED=1 to show Apple's native Metal Performance HUD overlay alongside Veyra.\nSet VEYRA_FRAME_LOG=/tmp/veyra.csv to record per-frame cadence & ML latency diagnostics.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
